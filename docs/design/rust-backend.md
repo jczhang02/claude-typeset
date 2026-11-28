@@ -19,9 +19,12 @@ formulas.
   macOS). Option `cjkFont` overrides it. The choice is kept in
   `~/.cache/typeset/cjk-font`.
 - Disk cache only for TeX fallback results, in `~/.cache/typeset/tex`
-  (`$XDG_CACHE_HOME/typeset`): pictures, and TeX's own `!` errors and "too
-  large" (an error is also keyed by the installed packages, so installing the
-  missing one clears it); never time or memory limits. Beside them, in
+  (`$XDG_CACHE_HOME/typeset`): pictures as TeX drew them, before they are
+  fitted to the cell and width (so a resize or another terminal fits them
+  again without TeX), and TeX's own `!` errors and a page too large to
+  raster (an error is also keyed by the installed packages, so installing
+  the missing one clears it); never time or memory limits, nor "too large"
+  for the reply, which is decided when the picture is fitted. Beside them, in
   `~/.cache/typeset/fmt`, the TeX preamble made into a format file, which a
   formula's latex run loads instead of reading the preamble (see
   `docs/compatibility.md`). The downloaded program

@@ -1,16 +1,21 @@
 //! TeX pictures kept on disk, in $XDG_CACHE_HOME/typeset/tex (else
 //! ~/.cache/typeset/tex): a TeX run takes a few hundred milliseconds, so a
-//! formula that falls back to TeX costs that once. RaTeX's pictures take a
-//! few milliseconds and are not kept.
+//! formula that falls back to TeX costs that once. What is kept is TeX's
+//! picture before it is fitted to the terminal (see tex.rs), so it serves
+//! any cell size and width. RaTeX's pictures take a few milliseconds and
+//! are not kept.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
-use crate::protocol::ItemResult;
-
+// A formula's entry takes 5 to 15 KB, a tikz-cd diagram's about as much, a
+// ```tikz block's 50 KB to a few hundred: the entries run out long before
+// the bytes, but for a cache of large pictures.
 const MAX_ENTRIES: usize = 2000;
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
 const STALE_TMP: Duration = Duration::from_secs(3600);
@@ -88,10 +93,12 @@ pub fn key(parts: &serde_json::Value) -> String {
         .collect()
 }
 
-pub fn get(key: &str) -> Option<ItemResult> {
-    let path = folder()?.join(format!("{key}.json"));
+/// The entry kept under `key` in `dir`, or None (none, or one this
+/// version cannot read).
+pub fn get<T: DeserializeOwned>(dir: &Path, key: &str) -> Option<T> {
+    let path = dir.join(format!("{key}.json"));
     let text = std::fs::read_to_string(&path).ok()?;
-    let found: ItemResult = serde_json::from_str(&text).ok()?;
+    let found: T = serde_json::from_str(&text).ok()?;
     // Recently used: pruned last.
     let _ = std::fs::File::options()
         .append(true)
@@ -101,14 +108,11 @@ pub fn get(key: &str) -> Option<ItemResult> {
 }
 
 /// Writes atomically (a temporary file, then a rename); false when it could not.
-pub fn put(key: &str, value: &ItemResult) -> bool {
-    let Some(dir) = folder() else {
-        return false;
-    };
+pub fn put<T: Serialize>(dir: &Path, key: &str, value: &T) -> bool {
     let Ok(text) = serde_json::to_string(value) else {
         return false;
     };
-    if !private_dir(&dir) {
+    if !private_dir(dir) {
         return false;
     }
     let tmp = dir.join(format!(
@@ -124,11 +128,8 @@ pub fn put(key: &str, value: &ItemResult) -> bool {
 }
 
 /// Deletes the least recently used entries beyond the bounds, down to 80 % of them.
-pub fn prune() {
-    let Some(dir) = folder() else {
-        return;
-    };
-    let Ok(listing) = std::fs::read_dir(&dir) else {
+pub fn prune(dir: &Path) {
+    let Ok(listing) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
