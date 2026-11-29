@@ -1,7 +1,7 @@
 import type { EngineInterface, PluginOptions } from 'claude-code'
 
 import { forgetRenderer, renderer } from './binary'
-import type { MathRef, Picture, PictureState } from './layout'
+import { printable, type MathRef, type Picture, type PictureState } from './layout'
 
 // A mermaid block's source for the renderer to draw as a tree (mermaid-text).
 export type DiagramRef = { latex: string; display: true; kind: 'diagram' }
@@ -626,7 +626,7 @@ async function runBatch($: EngineInterface, batch: Job[]): Promise<void> {
         ? { png: raw.png, columns: raw.columns, rows: raw.rows, textRow: raw.textRow }
         : isDiagram && isDrawing(raw)
           ? { lines: [...raw.lines], columns: raw.columns }
-          : { error: typeof (raw as Failure)?.error === 'string' ? (raw as Failure).error : isDiagram ? 'no drawing' : 'no picture' }
+          : { error: typeof (raw as Failure)?.error === 'string' ? printable((raw as Failure).error) : isDiagram ? 'no drawing' : 'no picture' }
     // A diagram's error is about its source (which may name a node "Timeout"), never a passing one.
     settle(job, result, keyOf(job.ref, job.maxColumns), !isDiagram && 'error' in result && isTransient(result.error))
   })
@@ -745,7 +745,7 @@ async function runCheck($: EngineInterface): Promise<Health> {
     })
     const health = JSON.parse(run.stdout) as Health
 
-    return { ...health, problems: Array.isArray(health.problems) ? health.problems : [] }
+    return { ...health, problems: Array.isArray(health.problems) ? health.problems.map(problem => printable(String(problem))) : [] }
   } catch (err) {
     return {
       ok: false,

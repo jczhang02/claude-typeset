@@ -15,6 +15,15 @@
 // - Formulas reach the blocks with the reply's own macros expanded (see
 //   "Reply-scoped macros"); one that held only definitions is left out.
 
+// Control characters (but '\n' and '\t'), bidi controls and noncharacters
+// would break the grid or reach the terminal; no drawing or message needs them.
+export const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩﷐-﷯￾￿]/g
+
+/** `text` without the characters UNSAFE names: for text from outside, such as a renderer's error. */
+export function printable(text: string): string {
+  return text.replace(UNSAFE, '')
+}
+
 export type Picture = { png: string; columns: number; rows: number; textRow: number }
 // `isBackend`: the failure is not the formula's own (the renderer could not
 // run, the cache overflowed), so the stand-in is the readable Unicode form;

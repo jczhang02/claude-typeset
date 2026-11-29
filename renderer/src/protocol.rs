@@ -165,9 +165,26 @@ pub enum ItemResult {
     },
 }
 
+/// `text` without control characters (but tab and newline), bidi controls
+/// and noncharacters: an error may quote what a tool printed, and the
+/// hooks draw it in the terminal, where such a character could act.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            let code = c as u32;
+            !(c.is_control() && c != '\n' && c != '\t'
+                || matches!(code, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+                || matches!(code, 0xFDD0..=0xFDEF)
+                || code & 0xFFFE == 0xFFFE)
+        })
+        .collect()
+}
+
 impl ItemResult {
     pub fn failure(error: impl Into<String>) -> Self {
-        ItemResult::Failure { error: error.into() }
+        ItemResult::Failure {
+            error: printable(&error.into()),
+        }
     }
 
     /// The picture marked as typeset by `name`; a failure as it is.
@@ -184,4 +201,19 @@ pub struct Answer {
     pub cell: Cell,
     pub fg: String,
     pub results: Vec<ItemResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_keeps_no_character_that_acts_in_a_terminal() {
+        let raw = "gs: \u{1b}]52;c;aGk=\u{7}bad\u{9b}31m \u{202e}x\u{fffe}\tend\nnext";
+        assert_eq!(printable(raw), "gs: ]52;c;aGk=bad31m x\tend\nnext");
+        let ItemResult::Failure { error } = ItemResult::failure(raw) else {
+            unreachable!()
+        };
+        assert_eq!(error, printable(raw));
+    }
 }
