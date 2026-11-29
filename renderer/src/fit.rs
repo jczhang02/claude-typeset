@@ -4,7 +4,7 @@
 //! the same row search, the same rounding (Python rounds half to even).
 
 use base64::Engine;
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use crate::protocol::{Cell, ItemResult, MAX_BOX, MIN_SCALE, Options};
@@ -92,8 +92,7 @@ fn resize(ink: &Ink, w: u32, h: u32) -> Result<Vec<u8>, String> {
     if (w, h) == (ink.width, ink.height) {
         return Ok(ink.rgba.clone());
     }
-    let src =
-        Image::from_vec_u8(ink.width, ink.height, ink.rgba.clone(), PixelType::U8x4).map_err(|e| e.to_string())?;
+    let src = ImageRef::new(ink.width, ink.height, &ink.rgba, PixelType::U8x4).map_err(|e| e.to_string())?;
     let mut dst = Image::new(w, h, PixelType::U8x4);
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     Resizer::new()
@@ -123,7 +122,7 @@ pub fn fit(ink: &Ink, display: bool, cfg: &Options, cell: Cell) -> ItemResult {
 
 /// The picture for `ink` drawn at `ratio` times the terminal's scale (the
 /// TeX fallback's raster is SUPERSAMPLE times it but for dpi rounding, or
-/// less for a formula too large to draw whole).
+/// less for a page that would pass MAX_PIXELS).
 pub fn fit_at(ink: &Ink, ratio: f64, display: bool, cfg: &Options, cell: Cell) -> ItemResult {
     let (cw, ch) = (f64::from(cell.width), f64::from(cell.height));
     let baseline = cfg.baseline * ch;
@@ -228,7 +227,11 @@ pub fn fit_block(ink: &Ink, ratio: f64, cfg: &Options, cell: Cell, max_rows: u32
         .min((f64::from(cfg.max_columns) * cw - 2.0 * PAD - 1.0) / width.max(1.0))
         .min((f64::from(max_rows) * ch - 2.0) / height.max(1.0));
     if scale < MIN_SCALE {
-        return ItemResult::failure("too large to fit the reply");
+        return ItemResult::failure(format!(
+            "too large to fit the reply ({:.0} x {:.0} pt)",
+            width / cfg.pt_px,
+            height / cfg.pt_px
+        ));
     }
     let w = round_half_even(width * scale).max(1.0) as u32;
     let h = round_half_even(height * scale).max(1.0) as u32;

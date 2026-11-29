@@ -6,12 +6,14 @@
 //! misplaces TikZ's text.
 //!
 //! Each formula runs alone (fallback is rare), isolated by sandbox.rs, and
-//! its result is kept on disk (cache.rs). The preamble of a formula or a
-//! tikz-cd diagram is loaded from a format file, made once by latex -ini
-//! and kept on disk too, as Org mode's LaTeX preview does: it saves two
-//! thirds of a latex run. The raster follows RaTeX's scale
-//! (dpi = ptPx * 72.27 * SUPERSAMPLE), so fit.rs places a TeX formula with
-//! the same arithmetic, its baseline on the text baseline.
+//! its picture is kept on disk (cache.rs) before it is fitted to the
+//! terminal: a new cell size or reply width fits it again, without TeX.
+//! The preamble of a formula or a tikz-cd diagram is loaded from a format
+//! file, made once by latex -ini and kept on disk too, as Org mode's LaTeX
+//! preview does: it saves two thirds of a latex run. The raster follows
+//! RaTeX's scale (dpi = ptPx * 72.27 * SUPERSAMPLE), so fit.rs places a TeX
+//! formula with the same arithmetic, its baseline on the text baseline,
+//! and scales it down as it does RaTeX's.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,12 +21,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cache;
 use crate::fit::{self, Ink, MAX_PIXELS, SUPERSAMPLE};
-use crate::protocol::{Cell, ItemResult, MAX_BOX, MIN_SCALE, Options};
+use crate::protocol::{Cell, ItemResult, Options};
 use crate::sandbox::{self, Outcome, Reads, Workdir};
 
 /// One formula's latex run; a run that takes longer is the formula's fault.
@@ -43,11 +47,12 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const PARALLEL: usize = 4;
 /// Part of every cache key: raise it when the preamble or the way a
-/// picture is made changes, so no picture of the old one is reused (6:
-/// runs are kept to their files, so no picture of a file a formula read
-/// before is shown again; 5 was taken by a build without that limit; 7:
-/// a font with only a Metafont source was drawn blank by builds of 6).
-const REVISION: u32 = 7;
+/// picture is made or kept changes, so no picture of the old one is reused
+/// (6: runs are kept to their files, so no picture of a file a formula
+/// read before is shown again; 5 was taken by a build without that limit;
+/// 7: a font with only a Metafont source was drawn blank by builds of 6;
+/// 8: the picture is kept before it is fitted to the terminal).
+const REVISION: u32 = 8;
 /// Why TeX is off where nothing keeps its runs from reading any file.
 const UNISOLATED: &str = "this kernel has no Landlock (Linux 5.13 or later, turned on), \
                           which keeps a TeX run from reading files outside its folder";
@@ -474,6 +479,56 @@ pub enum Job {
     },
 }
 
+/// A picture TeX drew, before it is fitted to the reply: the PNG dvipng or
+/// Ghostscript wrote, `depth` pixels of it below the baseline, rastered at
+/// `dpi`. It depends on the formula and on what TeX reads (colour, ptPx,
+/// packages, macros), never on the cell or the width.
+#[derive(Debug, Clone, PartialEq)]
+struct Drawn {
+    png: Vec<u8>,
+    depth: i64,
+    dpi: u32,
+}
+
+impl Drawn {
+    fn ink(&self) -> Result<Ink, String> {
+        let (rgba, width, height) = fit::decode(&self.png)?;
+        Ok(Ink {
+            rgba,
+            width,
+            height,
+            depth: self.depth,
+        })
+    }
+}
+
+/// What the disk cache keeps of a TeX run: the picture before it is
+/// fitted (its PNG in base64), or why there is none.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kept {
+    Drawn { png: String, depth: i64, dpi: u32 },
+    Refused { error: String },
+}
+
+impl Kept {
+    fn drawn(drawn: &Drawn) -> Kept {
+        Kept::Drawn {
+            png: base64::engine::general_purpose::STANDARD.encode(&drawn.png),
+            depth: drawn.depth,
+            dpi: drawn.dpi,
+        }
+    }
+}
+
+/// How a picture is fitted to the reply: a formula on the text baseline,
+/// or a ```tikz block on its own.
+#[derive(Debug, Clone, Copy)]
+enum Fit {
+    Formula { display: bool },
+    Block,
+}
+
 /// Where a format file stands in this request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -491,7 +546,13 @@ pub struct Tex<'a> {
     fg: String,
     tools: Tools,
     deadline: Instant,
+    /// Where pictures are kept ($XDG_CACHE_HOME/typeset/tex), or None to
+    /// keep none.
+    cache_dir: Option<PathBuf>,
     wrote: AtomicBool,
+    /// The latex runs this request made, for the tests.
+    #[cfg(test)]
+    latex_runs: AtomicUsize,
     /// Where format files are kept ($XDG_CACHE_HOME/typeset/fmt), or None
     /// to load the whole preamble every time.
     format_dir: Option<PathBuf>,
@@ -516,7 +577,10 @@ impl<'a> Tex<'a> {
             fg: fg.to_ascii_uppercase().trim_start_matches('#').to_string(),
             tools: Tools::find(),
             deadline: Instant::now() + REQUEST_BUDGET,
+            cache_dir: cache::folder(),
             wrote: AtomicBool::new(false),
+            #[cfg(test)]
+            latex_runs: AtomicUsize::new(0),
             format_dir: cache::base().map(|base| base.join("fmt")),
             formats: Arc::default(),
             builders: Mutex::default(),
@@ -624,8 +688,10 @@ impl<'a> Tex<'a> {
             }
         });
         self.wait_for_formats();
-        if self.wrote.load(Ordering::Relaxed) {
-            cache::prune();
+        if self.wrote.load(Ordering::Relaxed)
+            && let Some(dir) = &self.cache_dir
+        {
+            cache::prune(dir);
         }
         results
             .into_inner()
@@ -643,7 +709,7 @@ impl<'a> Tex<'a> {
                 ratex_error,
             } => self.cached(
                 "formula",
-                *display,
+                Fit::Formula { display: *display },
                 latex,
                 || self.formula(latex, *display, false),
                 |error| format!("{ratex_error}; TeX: {error}"),
@@ -667,7 +733,7 @@ impl<'a> Tex<'a> {
                 }
                 self.cached(
                     "diagram",
-                    *display,
+                    Fit::Formula { display: *display },
                     latex,
                     || self.formula(latex, *display, true),
                     |e| e,
@@ -691,56 +757,95 @@ impl<'a> Tex<'a> {
                     Ok(parsed) => parsed,
                     Err(error) => return ItemResult::failure(error),
                 };
-                self.cached("tikz", true, source, || self.tikz(&parsed), |e| e)
+                self.cached("tikz", Fit::Block, source, || self.tikz(&parsed), |e| e)
             }
         }
     }
 
-    /// `make`'s result, from the disk cache when it holds it; a failure's
-    /// text through `explain`. Only results that depend on the input alone
-    /// are kept. A picture stays right when a package is installed later,
-    /// a refusal may not (the package was missing), so a refusal is filed
-    /// under the installed packages too; a picture is found without
-    /// asking kpsewhich.
+    /// `make`'s picture, from the disk cache when it holds it, fitted to
+    /// this request's cell and width; a failure's text through `explain`.
+    /// The cache keeps the picture before it is fitted, so a hit is fitted
+    /// as a fresh one is, and only refusals that depend on the input alone.
+    /// A picture stays right when a package is installed later, a refusal
+    /// may not (the package was missing), so a refusal is filed under the
+    /// installed packages too; a picture is found without asking kpsewhich.
     fn cached(
         &self,
         kind: &str,
-        display: bool,
+        fit: Fit,
         latex: &str,
-        make: impl FnOnce() -> Result<ItemResult, Failure>,
+        make: impl FnOnce() -> Result<Drawn, Failure>,
         explain: impl FnOnce(String) -> String,
     ) -> ItemResult {
+        let dir = self.cache_dir.as_deref();
+        let display = match fit {
+            Fit::Formula { display } => display,
+            Fit::Block => true,
+        };
         let picture_key = cache::key(&self.key_parts(kind, display, latex, Value::Null));
-        if let Some(hit) = cache::get(&picture_key) {
-            return hit;
+        // An entry that will not decode is made again.
+        if let Some(Kept::Drawn { png, depth, dpi }) = dir.and_then(|dir| cache::get(dir, &picture_key))
+            && let Ok(png) = base64::engine::general_purpose::STANDARD.decode(png)
+            && let Ok(ink) = (Drawn { png, depth, dpi }).ink()
+        {
+            return self.fit(&ink, dpi, fit, explain);
         }
         let mut found: Vec<&String> = installed(&self.cfg.packages).names.iter().collect();
         found.sort();
         let refusal_key = cache::key(&self.key_parts(kind, display, latex, json!(found)));
-        if let Some(hit) = cache::get(&refusal_key) {
-            return hit;
+        if let Some(Kept::Refused { error }) = dir.and_then(|dir| cache::get(dir, &refusal_key)) {
+            return ItemResult::failure(explain(error));
         }
-        let (result, key) = match make() {
-            Ok(picture) => (picture.by("tex"), Some(&picture_key)),
-            Err(Failure::Refused(error)) => {
-                // As in the old backend, a TeX error or a size is kept; a
-                // time or memory limit may be the machine's (busy, a cold
-                // TeX Live) and is not.
-                let lasting = error.starts_with('!') || error.starts_with("too large");
-                (ItemResult::failure(explain(error)), lasting.then_some(&refusal_key))
+        let made = make().and_then(|drawn| {
+            let ink = drawn.ink().map_err(Failure::Refused)?;
+            Ok((drawn, ink))
+        });
+        let (outcome, kept) = match made {
+            Ok((drawn, ink)) => {
+                let kept = (Kept::drawn(&drawn), &picture_key);
+                (Ok((ink, drawn.dpi)), Some(kept))
             }
-            Err(Failure::Passing(error)) => (ItemResult::failure(error), None),
+            Err(Failure::Refused(error)) => {
+                // As in the old backend, a TeX error or a size is kept (here
+                // a page past MAX_PIXELS: too large for the reply is decided
+                // by fit); a time or memory limit may be the machine's
+                // (busy, a cold TeX Live) and is not.
+                let lasting = error.starts_with('!') || error.starts_with("too large");
+                let kept = lasting.then(|| (Kept::Refused { error: error.clone() }, &refusal_key));
+                (Err(error), kept)
+            }
+            Err(Failure::Passing(error)) => return ItemResult::failure(error),
         };
-        if let Some(key) = key
-            && cache::put(key, &result)
+        if let (Some(dir), Some((kept, key))) = (dir, kept)
+            && cache::put(dir, key, &kept)
         {
             self.wrote.store(true, Ordering::Relaxed);
         }
-        result
+        match outcome {
+            Ok((ink, dpi)) => self.fit(&ink, dpi, fit, explain),
+            Err(error) => ItemResult::failure(explain(error)),
+        }
+    }
+
+    /// `ink`, rastered at `dpi`, fitted to this request's cell and width.
+    /// A picture too large for them fails here, through `explain`, and is
+    /// drawn once the reply is wide enough.
+    fn fit(&self, ink: &Ink, dpi: u32, fit: Fit, explain: impl FnOnce(String) -> String) -> ItemResult {
+        let ratio = f64::from(dpi) / 72.27 / self.cfg.pt_px;
+        let fitted = match fit {
+            Fit::Formula { display } => fit::fit_at(ink, ratio, display, self.cfg, self.cell),
+            Fit::Block => fit::fit_block(ink, ratio, self.cfg, self.cell, TIKZ_ROWS),
+        };
+        match fitted {
+            ItemResult::Failure { error } => ItemResult::failure(explain(error)),
+            picture => picture.by("tex"),
+        }
     }
 
     /// Everything a TeX picture depends on (`installed`: the packages TeX
-    /// Live has, for a refusal; null for a picture).
+    /// Live has, for a refusal; null for a picture). Not the cell, the
+    /// baseline, minShrink, thicken or maxColumns: they only change how the
+    /// picture is fitted.
     fn key_parts(&self, kind: &str, display: bool, latex: &str, installed: Value) -> Value {
         let cfg = self.cfg;
         json!([
@@ -750,12 +855,7 @@ impl<'a> Tex<'a> {
             display,
             latex,
             self.fg,
-            [self.cell.width, self.cell.height],
-            cfg.baseline,
             cfg.pt_px,
-            cfg.min_shrink,
-            cfg.thicken,
-            cfg.max_columns,
             cfg.packages,
             cfg.macros,
             installed,
@@ -871,12 +971,14 @@ impl<'a> Tex<'a> {
     }
 
     /// The dpi to raster a page of `w` x `h` pt at: the full scale, or less
-    /// for one that is drawn smaller (`scale`) or would raster past MAX_PIXELS.
-    fn dpi_for(&self, w: f64, h: f64, scale: f64) -> f64 {
+    /// for one that would raster past MAX_PIXELS. Never less for a narrow
+    /// reply: fit.rs scales the picture down, so one raster serves every
+    /// cell size and width.
+    fn dpi_for(&self, w: f64, h: f64) -> u32 {
         let full = self.full_dpi();
         let area = (w * h * (full / 72.27).powi(2)).max(1.0);
         let fits = (0.8 * MAX_PIXELS as f64 / area).sqrt();
-        (full * scale.min(fits).min(1.0)).round().max(1.0)
+        (full * fits.min(1.0)).round().max(1.0) as u32
     }
 
     /// Writes f.tex and runs latex on it, from `format` when given (then
@@ -900,6 +1002,8 @@ impl<'a> Tex<'a> {
                 "f.tex",
             ])
             .collect();
+        #[cfg(test)]
+        self.latex_runs.fetch_add(1, Ordering::Relaxed);
         let outcome = sandbox::run(&argv, &dir.path, limit, None, Reads::Tex(&self.reads()));
         let log = sandbox::read_text(&dir.file("f.log"), LOG_READ).unwrap_or_default();
         match outcome {
@@ -924,7 +1028,7 @@ impl<'a> Tex<'a> {
 
     /// A formula typeset by TeX: through dvipng, or for a tikz-cd diagram
     /// (`diagram`) through dvips and Ghostscript.
-    fn formula(&self, latex: &str, display: bool, diagram: bool) -> Result<ItemResult, Failure> {
+    fn formula(&self, latex: &str, display: bool, diagram: bool) -> Result<Drawn, Failure> {
         let dir = Workdir::new().map_err(|e| Failure::Passing(format!("renderer could not make a folder: {e}")))?;
         let style = if display { r"\displaystyle" } else { r"\textstyle" };
         let border = if !diagram && OVERHANG.is_match(latex) {
@@ -962,20 +1066,9 @@ impl<'a> Tex<'a> {
             None => self.latex(&dir, &(head + &body), own, None)?,
         };
         let (wd, ht, dp) = measured(&log).ok_or_else(|| Failure::Refused("TeX made no page".into()))?;
-
-        // Drawn smaller to fit the reply (or not at all below MIN_SCALE):
-        // rastered at that scale, three times the terminal's pixels still.
-        let (cw, ch) = (f64::from(self.cell.width), f64::from(self.cell.height));
-        let pt_px = self.cfg.pt_px;
-        let scale = 1f64
-            .min((f64::from(self.cfg.max_columns) * cw - 5.0) / (wd * pt_px).max(1.0))
-            .min((f64::from(MAX_BOX) * ch - 2.0) / ((ht + dp) * pt_px).max(1.0));
-        if scale < MIN_SCALE {
-            return Err(Failure::Refused("too large".into()));
-        }
-        let dpi = self.dpi_for(wd + 2.0 * border, ht + dp + 2.0 * border, scale);
-        let ink = if diagram {
-            self.diagram_ink(&dir, dpi, dp + border)?
+        let dpi = self.dpi_for(wd + 2.0 * border, ht + dp + 2.0 * border);
+        if diagram {
+            self.diagram_page(&dir, dpi, dp + border)
         } else {
             // dvipng reads the image a PSfile special names itself, from
             // any path it may read: Landlock keeps it from most, but not
@@ -991,16 +1084,15 @@ impl<'a> Tex<'a> {
                 }
                 None => return Err(Failure::Refused("TeX made a page the renderer cannot read".into())),
             }
-            self.dvipng(&dir, dpi)?
-        };
-        Ok(fit::fit_at(&ink, dpi / 72.27 / pt_px, display, self.cfg, self.cell))
+            self.dvipng(&dir, dpi)
+        }
     }
 
     /// Page 1 of f.dvi through dvipng, with its depth below the baseline.
-    fn dvipng(&self, dir: &Workdir, dpi: f64) -> Result<Ink, Failure> {
+    fn dvipng(&self, dir: &Workdir, dpi: u32) -> Result<Drawn, Failure> {
         let [r, g, b] = crate::detect::rgb(&format!("#{}", self.fg));
         let fg = format!("rgb {r:.4} {g:.4} {b:.4}");
-        let dpi = format!("{dpi}");
+        let resolution = dpi.to_string();
         let argv = [
             "dvipng",
             "-T",
@@ -1013,7 +1105,7 @@ impl<'a> Tex<'a> {
             // No formula needs PostScript: Ghostscript is never started for it.
             "--noghostscript",
             "-D",
-            &dpi,
+            &resolution,
             "-fg",
             &fg,
             "-o",
@@ -1038,32 +1130,24 @@ impl<'a> Tex<'a> {
             .and_then(|c| c[1].parse().ok())
             .ok_or_else(|| Failure::Passing("dvipng gave no depth".into()))?;
         let png = std::fs::read(dir.file("p1.png")).map_err(|_| Failure::Passing("dvipng drew nothing".into()))?;
-        let (rgba, width, height) = fit::decode(&png).map_err(Failure::Refused)?;
-        Ok(Ink {
-            rgba,
-            width,
-            height,
-            depth,
-        })
+        Ok(Drawn { png, depth, dpi })
     }
 
     /// Page 1 of f.dvi through Ghostscript, `below` pt of it under the
     /// baseline (the box's depth and the border): Ghostscript reports no
     /// depth, and its page is the tight page preview set.
-    fn diagram_ink(&self, dir: &Workdir, dpi: f64, below: f64) -> Result<Ink, Failure> {
+    fn diagram_page(&self, dir: &Workdir, dpi: u32, below: f64) -> Result<Drawn, Failure> {
         let png = self.ghostscript(dir, dpi)?;
-        let (rgba, width, height) = fit::decode(&png).map_err(Failure::Refused)?;
-        Ok(Ink {
-            rgba,
-            width,
-            height,
-            depth: (below * dpi / 72.27).round() as i64,
+        Ok(Drawn {
+            png,
+            depth: (below * f64::from(dpi) / 72.27).round() as i64,
+            dpi,
         })
     }
 
     /// Page 1 of f.dvi through dvips (-R2: no shell, no absolute paths) and
     /// Ghostscript (-dSAFER), as a PNG with a transparent background.
-    fn ghostscript(&self, dir: &Workdir, dpi: f64) -> Result<Vec<u8>, Failure> {
+    fn ghostscript(&self, dir: &Workdir, dpi: u32) -> Result<Vec<u8>, Failure> {
         let reads = self.reads();
         let dvips = sandbox::run(
             &["dvips", "-q", "-R2", "-o", "f.ps", "f.dvi"],
@@ -1077,6 +1161,10 @@ impl<'a> Tex<'a> {
         }
         missing_font(dir)?;
         let resolution = format!("-r{dpi}");
+        // The whole page in memory (4 bytes a pixel): a large one is
+        // otherwise drawn in bands through a temporary file, which passes
+        // the sandbox's file size limit.
+        let bitmap = format!("-dMaxBitmap={}", MAX_PIXELS * 4);
         let gs = sandbox::run(
             &[
                 "gs",
@@ -1087,6 +1175,7 @@ impl<'a> Tex<'a> {
                 "-dLastPage=1",
                 "-sDEVICE=pngalpha",
                 &resolution,
+                &bitmap,
                 "-dTextAlphaBits=4",
                 "-dGraphicsAlphaBits=4",
                 "-sOutputFile=p1.png",
@@ -1104,9 +1193,9 @@ impl<'a> Tex<'a> {
     }
 
     /// A ```tikz block, in the terminal's text colour (black too, which a
-    /// dark terminal would hide), scaled down to the reply's width and at
-    /// most TIKZ_ROWS rows.
-    fn tikz(&self, source: &TikzSource) -> Result<ItemResult, Failure> {
+    /// dark terminal would hide); fit.rs scales it down to the reply's
+    /// width and at most TIKZ_ROWS rows.
+    fn tikz(&self, source: &TikzSource) -> Result<Drawn, Failure> {
         let dir = Workdir::new().map_err(|e| Failure::Passing(format!("renderer could not make a folder: {e}")))?;
         let mut extra = vec![r"\usepackage{tikz}".to_string()];
         extra.extend(source.preamble.iter().cloned());
@@ -1126,34 +1215,10 @@ impl<'a> Tex<'a> {
         // No format: a block's libraries and packages are its own.
         let log = self.latex(&dir, &document, PICTURE_TIMEOUT, None)?;
         let (wd, ht, dp) = measured(&log).ok_or_else(|| Failure::Refused("TeX made no page".into()))?;
-        let (cw, ch) = (f64::from(self.cell.width), f64::from(self.cell.height));
-        let pt_px = self.cfg.pt_px;
-        let scale = 1f64
-            .min((f64::from(self.cfg.max_columns) * cw - 5.0) / (wd * pt_px).max(1.0))
-            .min((f64::from(TIKZ_ROWS) * ch - 2.0) / ((ht + dp) * pt_px).max(1.0));
-        if scale < MIN_SCALE {
-            return Err(Failure::Refused(format!(
-                "too large to fit the reply ({wd:.0} x {:.0} pt)",
-                ht + dp
-            )));
-        }
         let page = 2.0 * PICTURE_BORDER_PT;
-        let dpi = self.dpi_for(wd + page, ht + dp + page, scale);
+        let dpi = self.dpi_for(wd + page, ht + dp + page);
         let png = self.ghostscript(&dir, dpi)?;
-        let (rgba, width, height) = fit::decode(&png).map_err(Failure::Refused)?;
-        let ink = Ink {
-            rgba,
-            width,
-            height,
-            depth: 0,
-        };
-        Ok(fit::fit_block(
-            &ink,
-            dpi / 72.27 / pt_px,
-            self.cfg,
-            self.cell,
-            TIKZ_ROWS,
-        ))
+        Ok(Drawn { png, depth: 0, dpi })
     }
 }
 
@@ -1412,12 +1477,20 @@ pub fn health(cfg: &Options, cell: Cell, fg: &str) -> (Value, Vec<String>) {
         }
         if cfg.tex_fallback && tools.dvipng && problems.is_empty() {
             let tex = Tex::new(cfg, cell, fg);
-            let probe = tex.formula("x^2", false, false);
+            // Fitted as a request's picture is, so a page too large for
+            // this cell fails here too.
+            let drawn = |latex: &str, display: bool, diagram: bool| {
+                tex.formula(latex, display, diagram).and_then(|drawn| {
+                    let ink = drawn.ink().map_err(Failure::Refused)?;
+                    Ok(tex.fit(&ink, drawn.dpi, Fit::Formula { display }, |e| e))
+                })
+            };
+            let probe = drawn("x^2", false, false);
             works = Value::Bool(matches!(probe, Ok(ItemResult::Picture { .. })));
             if let Some(error) = probe_failure(probe) {
                 problems.push(format!("TeX fallback test failed: {error}"));
             } else if tikz_cd && tools.dvips && tools.gs {
-                let probe = tex.formula(r"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}", true, true);
+                let probe = drawn(r"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}", true, true);
                 if let Some(error) = probe_failure(probe) {
                     problems.push(format!("tikz-cd test failed: {error}"));
                 }
@@ -1656,7 +1729,7 @@ mod tests {
                     tex.preamble(&[])
                 );
                 tex.latex(&dir, &document, FORMULA_TIMEOUT, None).unwrap();
-                let ink = fit::crop_to_ink(&tex.dvipng(&dir, tex.full_dpi().round()).unwrap());
+                let ink = fit::crop_to_ink(&tex.dvipng(&dir, tex.full_dpi().round() as u32).unwrap().ink().unwrap());
                 let base_row = ink.height as i64 - ink.depth;
                 let w = ink.width as usize;
                 let last_solid = (0..ink.height as usize)
@@ -1689,7 +1762,8 @@ mod tests {
             );
             let log = tex.latex(&dir, &document, FORMULA_TIMEOUT, None).unwrap();
             let (_, _, dp) = measured(&log).unwrap();
-            let ink = fit::crop_to_ink(&tex.diagram_ink(&dir, tex.full_dpi().round(), dp + 1.0).unwrap());
+            let drawn = tex.diagram_page(&dir, tex.full_dpi().round() as u32, dp + 1.0).unwrap();
+            let ink = fit::crop_to_ink(&drawn.ink().unwrap());
             let base_row = ink.height as i64 - ink.depth;
             let w = ink.width as usize;
             let last_solid = (0..ink.height as usize)
@@ -1759,7 +1833,7 @@ mod tests {
                 );
             } else {
                 let first = fast.formula("x^2", false, false);
-                assert!(matches!(first, Ok(ItemResult::Picture { .. })), "{first:?}");
+                assert!(first.is_ok(), "{first:?}");
                 fast.wait_for_formats();
             }
             assert!(path.is_file(), "the format is made");
@@ -1817,7 +1891,7 @@ mod tests {
             };
             std::fs::write(&path, bytes).unwrap();
             let drawn = tex.formula("x^2", false, false);
-            assert!(matches!(drawn, Ok(ItemResult::Picture { .. })), "{broken}: {drawn:?}");
+            assert!(drawn.is_ok(), "{broken}: {drawn:?}");
             assert!(!path.exists(), "{broken}: the format is deleted");
             assert!(!sources_of(&path).exists(), "{broken}: with its list");
             assert_eq!(lock(&tex.formats).get(&path), Some(&Slot::Broken), "{broken}");
@@ -1859,13 +1933,78 @@ mod tests {
             }
             assert!(!sources_unchanged(&path), "{case}");
             let drawn = tex.formula("x^2", false, false);
-            assert!(matches!(drawn, Ok(ItemResult::Picture { .. })), "{case}: {drawn:?}");
+            assert!(drawn.is_ok(), "{case}: {drawn:?}");
             tex.wait_for_formats();
             assert_eq!(lock(&tex.formats).get(&path), Some(&Slot::Ready), "{case}: made again");
             assert!(sources_unchanged(&path), "{case}: with a list of the files as they are");
             drop(tex);
             std::fs::remove_dir_all(&folder).unwrap();
         }
+    }
+
+    /// A kept picture serves every cell size and width: TeX runs once, and
+    /// each answer is what a request with no cache gives. One too large
+    /// for a narrow reply is drawn in a wide one, whichever comes first.
+    /// The ```tikz block is large: rastered whole, it passes the size at
+    /// which Ghostscript would draw it in bands through a temporary file.
+    #[test]
+    fn a_kept_picture_is_fitted_anew_to_each_cell_and_width() {
+        if !tex_here() {
+            return;
+        }
+        let folder = format_folder("kept");
+        let (large, small) = (Cell { width: 19, height: 42 }, Cell { width: 10, height: 22 });
+        let cases = [(large, 255), (large, 120), (small, 255), (small, 120), (large, 2)];
+        let reversed: Vec<_> = cases.iter().rev().copied().collect();
+        let formula = |latex: &str| Job::Formula {
+            latex: latex.into(),
+            display: false,
+            ratex_error: "RaTeX".into(),
+        };
+        let mut jobs = vec![
+            (formula(r"\SI{1234567}{\metre\per\second}"), &cases[..]),
+            (formula(r"\SI{7654321}{\metre\per\second}"), &reversed[..]),
+        ];
+        let tools = Tools::find();
+        if tools.dvips && tools.gs {
+            let source = r"\draw[step=1] (0,0) grid (24,18); \draw (12,9) circle (8);";
+            jobs.push((Job::Tikz { source: source.into() }, &cases[..]));
+        } else {
+            eprintln!("note: dvips or gs not on PATH, the kept ```tikz block skipped");
+        }
+        for (job, order) in jobs {
+            let latex = match &job {
+                Job::Formula { latex, .. } | Job::Diagram { latex, .. } => latex,
+                Job::Tikz { source } => source,
+            };
+            let mut runs = Vec::new();
+            for &(cell, max_columns) in order {
+                let mut cfg = options();
+                cfg.max_columns = max_columns;
+                let answer = |dir: Option<&PathBuf>| {
+                    let mut tex = Tex::new(&cfg, cell, "#000000");
+                    tex.format_dir = None;
+                    tex.cache_dir = dir.cloned();
+                    let answer = tex.run_all(std::slice::from_ref(&job));
+                    (format!("{answer:?}"), tex.latex_runs.load(Ordering::Relaxed))
+                };
+                let (kept, ran) = answer(Some(&folder));
+                let (fresh, _) = answer(None);
+                assert_eq!(kept, fresh, "{latex} at {cell:?}, {max_columns} columns");
+                let drawn = kept.contains("Picture");
+                assert_eq!(drawn, max_columns > 2, "{latex} at {max_columns} columns: {kept}");
+                if !drawn {
+                    let refusal = match job {
+                        Job::Tikz { .. } => "too large to fit the reply",
+                        _ => "RaTeX; TeX: too large",
+                    };
+                    assert!(kept.contains(refusal), "{kept}");
+                }
+                runs.push(ran);
+            }
+            assert_eq!(runs, [1, 0, 0, 0, 0], "{latex}: latex runs per request");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

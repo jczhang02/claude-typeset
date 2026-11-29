@@ -97,8 +97,9 @@ refuses it too, the error names both (`ParseError: ...; TeX: ! ...`).
 - **Scale and baseline.** dvipng rasters at `ptPx * 72.27 * 3` dpi, the
   scale RaTeX draws at, with `--depth` (which counts preview's border), so
   `fit.rs` places the picture with the same arithmetic, its baseline on
-  the text baseline. A formula too wide for the reply is rastered smaller
-  rather than at full size and shrunk.
+  the text baseline. A formula too wide for the reply is rastered at full
+  size all the same (smaller only past 25.6 million pixels) and shrunk by
+  `fit.rs`, as RaTeX's are, so one raster serves every width and cell size.
 - **Fonts.** A TeX formula is drawn in Latin Modern, close to but not the
   same as KaTeX's fonts. CJK text goes through CJKutf8 (Korean for Hangul,
   Japanese for kana, else Simplified Chinese), not the system font.
@@ -126,14 +127,18 @@ refuses it too, the error names both (`ParseError: ...; TeX: ! ...`).
   formulas of a call made while it is built read the whole preamble; a
   format that does not load is deleted and the formula typeset without it.
 - **Cache.** TeX pictures, and errors that come from the formula itself
-  (TeX's own `!` errors, too large; not a time or memory limit, which a
-  busy machine may hit), are kept in `$XDG_CACHE_HOME/typeset/tex` (else
-  `~/.cache/typeset/tex`), keyed by a SHA-256 of the renderer version,
-  the options that change the picture (colour, cell size, baseline,
-  `ptPx`, `minShrink`, `thicken`, width, `packages`, `macros`) and the
-  formula; an error also by the packages TeX Live has, so installing the
-  missing one clears it. At most 2000 entries or 200 MB, the least
-  recently used deleted first. RaTeX's pictures are not kept on disk.
+  (TeX's own `!` errors, a page too large to raster; not a time or memory
+  limit, which a busy machine may hit), are kept in
+  `$XDG_CACHE_HOME/typeset/tex` (else `~/.cache/typeset/tex`), keyed by a
+  SHA-256 of the renderer version, the options TeX reads (colour, `ptPx`,
+  `packages`, `macros`) and the formula; an error also by the packages
+  TeX Live has, so installing the missing one clears it. A picture is
+  kept as TeX drew it, before it is fitted to the terminal, and fitted
+  again on every use: a new cell size (another terminal), width,
+  baseline, `minShrink` or `thicken` costs no TeX run. A picture too
+  large for a narrow reply fails there and is drawn once the reply is
+  wide enough. At most 2000 entries or 200 MB, the least recently used
+  deleted first. RaTeX's pictures are not kept on disk.
 
 On the corpora, the TeX fallback draws `\SI`, `\si`, `\dv`, `\pdv`, `\dd`,
 `\vb*`, `\qty`, `\mapsfrom`, `\reflectbox`, plain TeX's `\root` and
