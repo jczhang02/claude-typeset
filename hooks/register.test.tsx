@@ -346,6 +346,152 @@ describe('replies', () => {
   })
 })
 
+// The Texts drawn in the colour of a formula that failed to typeset, and
+// those drawn dim.
+type FoundText = { text?: string; props?: unknown }
+const marked = (texts: FoundText[]) => texts.filter(found => (found.props as { color?: string }).color === 'error').map(found => found.text)
+const dimmed = (texts: FoundText[]) => texts.filter(found => (found.props as { dimColor?: boolean }).dimColor === true).map(found => found.text)
+
+describe('failed formulas', () => {
+  test('a formula that failed to typeset is drawn in the error colour, inline and display', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const ui = await $.ui.mount({ ...reply('Bad $\\broken{x}$ and good $x^2$.\n\n$$\\broken y$$'), surface: 'terminal' })
+    await clock.advance(100)
+    const texts = await ui.findAll({ type: 'Text' })
+    expect(marked(texts)).toHaveLength(2)
+    expect(marked(texts)).toContain('$\\broken{x}$')
+    expect(dimmed(texts)).toHaveLength(0)
+    // The text around it and the good formula are not marked.
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    expect((await ui.find({ type: 'Text', text: /Bad/ }))?.props).not.toMatchObject({ color: 'error' })
+    await ui.unmount()
+  })
+
+  test('a pending formula is dim, not marked', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const ui = await $.ui.mount({ ...reply('Soon $\\broken{x}$.\n\n$$\\broken y$$'), surface: 'terminal' })
+    const texts = await ui.findAll({ type: 'Text' })
+    expect(marked(texts)).toHaveLength(0)
+    expect(dimmed(texts)).toHaveLength(2)
+    await clock.advance(100)
+    await ui.unmount()
+  })
+
+  test('with the renderer down, stand-ins are not marked', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on, { ok: false, problems: ['typeset-render is downloading'] })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const ui = await $.ui.mount({ ...reply('Has $\\broken{x}$.\n\n$$\\broken y$$'), surface: 'terminal' })
+    await clock.advance(100)
+    const texts = await ui.findAll({ type: 'Text' })
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(0)
+    expect(marked(texts)).toHaveLength(0)
+    expect(dimmed(texts)).toHaveLength(0)
+    await ui.unmount()
+  })
+
+  test('a call that keeps failing leaves its formulas unmarked once the retries are used up', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on, HEALTHY, () => ran('not an answer'))
+    const ui = panes(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const view = await $.ui.mount({ ...reply('Has $\\alpha^2$.\n\n$$y^2$$'), surface: 'terminal' })
+    for (let i = 0; i < 6; i++) await clock.advance(100)
+    // Asked once and again twice (RETRIES), then kept: no more calls.
+    expect(backend.batches).toHaveLength(3)
+    const texts = await view.findAll({ type: 'Text' })
+    expect(marked(texts)).toHaveLength(0)
+    expect(dimmed(texts)).toHaveLength(0)
+    // The readable Unicode stand-in, not the source of a formula TeX refused.
+    expect(texts.map(found => found.text)).toEqual(expect.arrayContaining(['α²', 'y²']))
+    expect(texts.map(found => found.text)).not.toContain('$\\alpha^2$')
+    await view.unmount()
+    expect((await statusBand($, ui)).join('\n')).toContain('the renderer exited 0 with no answer')
+  })
+
+  test('a TeX tool that keeps failing leaves its formula unmarked; a TeX error beside it is marked', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on, HEALTHY, request => {
+      const results = request.items.map(item => ({ error: item.latex.includes('\\broken') ? '! Undefined control sequence.' : 'dvipng exited 1' }))
+
+      return ran(JSON.stringify({ cell: { width: 19, height: 42 }, fg: '#4c4f69', results }))
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const view = await $.ui.mount({ ...reply('Bad $\\broken{x}$ and $\\alpha^2$.'), surface: 'terminal' })
+    for (let i = 0; i < 6; i++) await clock.advance(100)
+    expect(backend.batches.map(batch => batch.length)).toEqual([2, 1, 1])
+    const texts = await view.findAll({ type: 'Text' })
+    expect(marked(texts)).toEqual(['$\\broken{x}$'])
+    expect(dimmed(texts)).toHaveLength(0)
+    expect(texts.map(found => found.text)).toContain('α²')
+    await view.unmount()
+  })
+
+  test('a font whose bitmap cannot be made is asked for again, then left unmarked', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on, HEALTHY, request => {
+      const results = request.items.map(() => ({ error: 'no bitmap of the font bbm10 could be found or made' }))
+
+      return ran(JSON.stringify({ cell: { width: 19, height: 42 }, fg: '#4c4f69', results }))
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const view = await $.ui.mount({ ...reply('Has $\\alpha^2$.'), surface: 'terminal' })
+    for (let i = 0; i < 6; i++) await clock.advance(100)
+    expect(backend.batches).toHaveLength(3)
+    const texts = await view.findAll({ type: 'Text' })
+    expect(marked(texts)).toHaveLength(0)
+    expect(texts.map(found => found.text)).toContain('α²')
+    await view.unmount()
+  })
+
+  test('a picture the terminal cannot show is an Image with its stand-in as alt, not marked', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const ui = await $.ui.mount({ ...reply('Has $x^2$.\n\n$$y^2$$'), surface: 'terminal' })
+    await clock.advance(100)
+    const images = await ui.findAll({ type: 'Image' })
+    expect(images.map(image => (image.props as { alt?: string }).alt)).toEqual(['x²', 'y²'])
+    expect(marked(await ui.findAll({ type: 'Text' }))).toHaveLength(0)
+    await ui.unmount()
+  })
+
+  test('off, and math in a table, leave the drawing to the engine, unmarked', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const table = await $.ui.mount({ ...reply('| a |\n|---|\n| $\\broken{x}$ |'), surface: 'terminal' })
+    expect((await table.findAll({ type: 'Text' })).map(found => found.text)).toEqual(['engine'])
+    await table.unmount()
+    await $.command.run({ ...RUN, command: 'typeset', args: 'off' })
+    const off = await $.ui.mount({ ...reply('Bad $\\broken{x}$.'), surface: 'terminal' })
+    await clock.advance(100)
+    expect((await off.findAll({ type: 'Text' })).map(found => found.text)).toEqual(['engine'])
+    await off.unmount()
+    await $.command.run({ ...RUN, command: 'typeset', args: 'on' })
+  })
+})
+
 describe('edge cases', () => {
   test('math only in a table reaches the engine as Unicode', async ($, on) => {
     const backend = host(on)

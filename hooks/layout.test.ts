@@ -634,15 +634,15 @@ describe('layoutParagraph', () => {
     const [line] = layoutParagraph(onlyParagraph('a $\\alpha^2$ b $\\bad$'), pictures({ '\\bad': { error: 'boom' } }), 40)
     expect(line?.runs).toEqual([
       { kind: 'text', text: 'a ', style: {}, marginTop: 0 },
-      { kind: 'fallback', text: 'α²', latex: '\\alpha^2', marginTop: 0, isError: false },
+      { kind: 'fallback', text: 'α²', latex: '\\alpha^2', marginTop: 0, why: 'pending' },
       { kind: 'text', text: ' b ', style: {}, marginTop: 0 },
-      { kind: 'fallback', text: '$\\bad$', latex: '\\bad', marginTop: 0, isError: true },
+      { kind: 'fallback', text: '$\\bad$', latex: '\\bad', marginTop: 0, why: 'failed' },
     ])
   })
 
   test('with the renderer down a formula draws Unicode', () => {
     const [line] = layoutParagraph(onlyParagraph('$\\alpha^2$'), () => ({ error: 'no latex', isBackend: true }), 40)
-    expect(line?.runs).toEqual([{ kind: 'fallback', text: 'α²', latex: '\\alpha^2', marginTop: 0, isError: true }])
+    expect(line?.runs).toEqual([{ kind: 'fallback', text: 'α²', latex: '\\alpha^2', marginTop: 0, why: 'unavailable' }])
   })
 
   test('a long stand-in is cut like text', () => {

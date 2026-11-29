@@ -107,7 +107,7 @@ The mod is developed in Ghostty inside tmux.
 
 ### Math
 
-A formula is kept on one text row when it fits at 80 % of its size or more; a taller one (a fraction, a sum with limits) makes only its own line taller. Bold, italic, strikethrough, inline code and links around formulas keep their styles, and list items keep their markers and hanging indents. Until a picture is ready, and when the engine cannot typeset a formula, its Unicode stand-in takes its place. A whole `align`, `gather` or `equation` is drawn as its inner form (`aligned`, `gathered`), without equation numbers; `\tag{x}` draws as a plain (x).
+A formula is kept on one text row when it fits at 80 % of its size or more; a taller one (a fraction, a sum with limits) makes only its own line taller. Bold, italic, strikethrough, inline code and links around formulas keep their styles, and list items keep their markers and hanging indents. Until a picture is ready, its Unicode stand-in takes its place, drawn dim. A formula that cannot be typeset is drawn in the theme's error colour, so it reads apart from the text: inline as its LaTeX source, display as its Unicode stand-in. `/typeset status` lists the error. A whole `align`, `gather` or `equation` is drawn as its inner form (`aligned`, `gathered`), without equation numbers; `\tag{x}` draws as a plain (x).
 
 Not math: code spans and code blocks, `\$`, and prices such as `$5 and $10` (the pandoc rule: an opening `$` must be followed by a non-space, a closing `$` must follow a non-space and must not be followed by a digit). Headings, tables and blockquotes are drawn by Claude Code's own Markdown renderer, so a formula inside one shows as its Unicode stand-in.
 
@@ -308,7 +308,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 - **Formulas sit too high or too low.** Set `baseline` for your font, and `cell` if tmux reports the wrong size (`tmux display -p '#{client_cell_width}x#{client_cell_height}'`).
 - **Formulas are too large or too small.** Change `ptPx`.
 - **Formulas look faint or thin beside the text.** Raise `thicken` (2 to 2.5). On a desktop scaled by a fraction (1.25, 1.5) the compositor shrinks the whole window, which thins strokes further.
-- **One formula shows as text.** The engine refused it (and TeX too, when installed); `/typeset status` lists recent errors. Check [docs/compatibility.md](docs/compatibility.md).
+- **One formula shows as text in the error colour.** The engine refused it (and TeX too, when installed); `/typeset status` lists recent errors. Check [docs/compatibility.md](docs/compatibility.md).
 - **A diagram shows as source.** The dim line under it says why. A wider window helps when it is too wide.
 - **Claude writes math in code blocks.** Check that `promptHint` is on; the note applies from the next turn.
 - **Lines of base64 appear in the pane, and old lines stay on screen.** Something other than Claude Code wrote to the pane's tty while a picture was being sent, often a hook that sends a desktop notification (`printf '\ePtmux;...' > "#{pane_tty}"`). A picture can be 100 KB or more and goes out in several writes; a sequence that lands between two of them ends the picture early, and tmux draws the rest of it as text. Never write to the tty of a Claude Code pane: send the sequence through another pane, such as a short-lived hidden window with `allow-passthrough all`, as tmux passes each pane's passthrough to the terminal in one piece. Resize or zoom the pane (`prefix z` twice) to redraw it.

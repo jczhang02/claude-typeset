@@ -1,6 +1,6 @@
 import type { Elements, EngineInterface, Register, RenderElement } from 'claude-code'
 
-import { layoutParagraph, mathRefs, parseMessage, stringWidth, toUnicode } from './layout'
+import { layoutParagraph, mathRefs, parseMessage, standInWhy, stringWidth, toUnicode } from './layout'
 import type { Block, Line, MathRef, PictureState, Run } from './layout'
 import { renderMermaid, treeRoute, treeRows } from './mermaid'
 import type { DiagramResult, DiagramRole, DiagramSegment } from './mermaid'
@@ -44,6 +44,10 @@ const BULLET_MAC = '⏺'
 const BULLET_OTHER = '●'
 // The theme key the engine's Markdown draws inline code in.
 const CODE_COLOR = 'permission'
+// The theme key a formula that failed to typeset is drawn in, so it reads
+// apart from the text around it: the red of the status band's broken mark,
+// which the theme sets for light and dark. A colour only: no cell changes.
+const FAILED_COLOR = 'error'
 // Diagram colours: Catppuccin blue for boxes, lavender for lines and arrows,
 // in the flavour that matches the formulas' colour (Latte on a light
 // background, Mocha on a dark one); labels in the body text colour.
@@ -196,7 +200,7 @@ function drawRun(t: Table, run: Run): RenderElement {
     return lifted(
       t,
       run.marginTop,
-      <Text dimColor={!run.isError} wrap="truncate">
+      <Text dimColor={run.why === 'pending'} color={run.why === 'failed' ? FAILED_COLOR : undefined} wrap="truncate">
         {run.text}
       </Text>,
     )
@@ -234,7 +238,9 @@ function drawDisplay(t: Table, block: Extract<Block, { kind: 'display' }>, state
   const body = isPicture ? (
     <Image source={{ png: state.png }} columns={state.columns} rows={state.rows} alt={altFor(latex, state.columns)} />
   ) : (
-    <Text dimColor={state === 'pending'}>{toUnicode(latex)}</Text>
+    <Text dimColor={state === 'pending'} color={standInWhy(state) === 'failed' ? FAILED_COLOR : undefined}>
+      {toUnicode(latex)}
+    </Text>
   )
   const centred = (
     <Box width={displayRoom(block, width)} justifyContent="center" flexShrink={0}>

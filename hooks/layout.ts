@@ -26,8 +26,9 @@ export function printable(text: string): string {
 
 export type Picture = { png: string; columns: number; rows: number; textRow: number }
 // `isBackend`: the failure is not the formula's own (the renderer could not
-// run, the cache overflowed), so the stand-in is the readable Unicode form;
-// any other error is TeX refusing the formula, shown as its source.
+// run, the cache overflowed, a call kept failing for a passing reason), so
+// the stand-in is the readable Unicode form; any other error is TeX refusing
+// the formula, shown as its source.
 export type PictureState = Picture | { error: string; isBackend?: boolean } | 'pending'
 export type Style = { bold?: boolean; italic?: boolean; code?: boolean; strike?: boolean; link?: string }
 export type Inline = { kind: 'text'; text: string; style: Style } | { kind: 'math'; latex: string }
@@ -45,10 +46,15 @@ export type Block =
   | { kind: 'tikz'; source: string; indent: number; gapBefore?: boolean }
 // `kind: 'tikz'`: a ```tikz block's body, drawn as a picture of its own.
 export type MathRef = { latex: string; display: boolean; kind?: 'tikz' }
+// Why a formula shows as text: its picture is on its way ('pending'), the
+// renderer cannot draw now ('unavailable': down, still downloading, the
+// cache full, a call that kept timing out or crashing), or the formula
+// itself failed to typeset ('failed').
+export type StandIn = 'pending' | 'unavailable' | 'failed'
 export type Run =
   | { kind: 'text'; text: string; style: Style; marginTop: number }
   | { kind: 'image'; picture: Picture; latex: string; marginTop: number }
-  | { kind: 'fallback'; text: string; latex: string; marginTop: number; isError: boolean }
+  | { kind: 'fallback'; text: string; latex: string; marginTop: number; why: StandIn }
 export type Line = { runs: Run[]; height: number }
 
 // ---------------------------------------------------------------------------
@@ -2929,10 +2935,17 @@ function mathWidth(latex: string, state: PictureState): number {
   return Math.max(1, stringWidth(standIn(latex, state)))
 }
 
+/** Why a formula without a picture shows as text. */
+export function standInWhy(state: Exclude<PictureState, Picture>): StandIn {
+  if (state === 'pending') return 'pending'
+
+  return state.isBackend ? 'unavailable' : 'failed'
+}
+
 // What a formula without a picture draws as: Unicode while it is pending or
 // the renderer is down, its own source once TeX refused it.
 function standIn(latex: string, state: PictureState): string {
-  return state !== 'pending' && 'error' in state && !state.isBackend ? `$${latex}$` : toUnicode(latex)
+  return !isPicture(state) && standInWhy(state) === 'failed' ? `$${latex}$` : toUnicode(latex)
 }
 
 // Break inlines into units no line may break inside, each with the space before it.
@@ -3201,7 +3214,7 @@ function toLine(placed: Placed[], prefix: string): Line {
       height = Math.max(height, marginTop + state.rows)
     } else {
       const text = item.text ?? standIn(item.latex, state)
-      runs.push({ kind: 'fallback', text, latex: item.latex, marginTop: lift, isError: state !== 'pending' })
+      runs.push({ kind: 'fallback', text, latex: item.latex, marginTop: lift, why: standInWhy(state) })
     }
   }
 
