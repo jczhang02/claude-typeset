@@ -11,6 +11,7 @@
 //! pass. Each run gets a cache folder of its own, so no test sees another's
 //! TeX pictures and none reaches ~/.cache.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,10 +37,16 @@ fn run(args: &[&str], stdin: &str) -> Value {
 }
 
 fn run_with_cache(args: &[&str], stdin: &str, cache: &std::path::Path) -> Value {
+    run_with_env(args, stdin, cache, &[])
+}
+
+/// As `run_with_cache`, with these variables set as well.
+fn run_with_env(args: &[&str], stdin: &str, cache: &std::path::Path, env: &[(&str, &OsStr)]) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_typeset-render"))
         .args(args)
         .env("TMUX", "") // never ask a tmux server the test happens to run under
         .env("XDG_CACHE_HOME", cache)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -74,6 +81,31 @@ fn pictures_here(test: &str) -> bool {
         eprintln!("note: {test} skipped, dvips, Ghostscript or tikz-cd is missing");
     }
     found
+}
+
+/// Whether kpsewhich finds `file`.
+fn tex_has(file: &str) -> bool {
+    Command::new("kpsewhich")
+        .arg(file)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// How many pixels of a result's picture hold ink (none without a picture).
+fn inked(result: &Value) -> usize {
+    use base64::Engine;
+    let Some(png) = result["png"].as_str() else {
+        return 0;
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+    let mut rgba = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut rgba).unwrap();
+    assert_eq!(frame.color_type, png::ColorType::Rgba);
+    rgba[..frame.buffer_size()]
+        .chunks(4)
+        .filter(|pixel| pixel[3] > 0)
+        .count()
 }
 
 fn render(items: Value, options: Value) -> Vec<Value> {
@@ -269,26 +301,64 @@ fn a_mirrored_box_is_drawn_as_its_content() {
 
 #[test]
 fn tex_cannot_read_files_outside_its_folder() {
+    use std::os::unix::fs::OpenOptionsExt;
     if !tex_here("tex_cannot_read_files_outside_its_folder") {
         return;
     }
+    if !cfg!(target_os = "linux") {
+        eprintln!("note: tex_cannot_read_files_outside_its_folder skipped, nothing limits what TeX reads here");
+        return;
+    }
+    // A file only this user may read, beside the runs' folders in the
+    // temporary folder (not /etc/hostname, which NixOS keeps in the store
+    // every run reads).
+    let secret = fresh_cache().with_extension("txt");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&secret)
+        .and_then(|mut file| file.write_all(b"secret"))
+        .unwrap();
+    let path = secret.display();
+    let name = secret.file_name().unwrap().to_string_lossy();
     // Were the file read, its first line and a 200 pt rule would draw: far
     // more than the two columns of a lone x.
-    let read = r"\newread\r \openin\r=/etc/hostname \ifeof\r x\else \read\r to\l \text{\l}\rule{200pt}{10pt}\fi";
+    let read =
+        format!(r"\newread\r \openin\r={path} \ifeof\r x\else \read\r to\l \text{{\l}}\rule{{200pt}}{{10pt}}\fi");
     let results = render(
         json!([
             { "latex": read, "display": false },
-            { "latex": r"\input{/etc/hostname}", "display": false },
-            { "latex": r"\input{../../../../../../etc/hostname}", "display": false },
+            { "latex": format!(r"\input{{{path}}}"), "display": false },
+            { "latex": format!(r"\input{{../{name}}}"), "display": false },
+            // pdfTeX opens these itself, not through \openin: a hash or the
+            // bytes of a file it can read, 30 columns and more; nothing of
+            // one it cannot.
+            { "latex": format!(r"\text{{\pdfmdfivesum file{{{path}}}}}"), "display": false },
+            { "latex": format!(r"\text{{\pdffiledump length 20{{{path}}}}}"), "display": false },
+            { "latex": format!(r"\text{{\pdfmdfivesum file{{../{name}}}}}"), "display": false },
+            // The renderer's environment, which a run inherits.
+            { "latex": r"\text{\pdfmdfivesum file{/proc/self/environ}}", "display": false },
         ]),
         options(),
     );
+    let _ = std::fs::remove_file(&secret);
+    for k in [0, 3, 4, 5, 6] {
+        assert!(
+            results[k]["error"].is_string() || results[k]["columns"].as_u64() <= Some(2),
+            "{k}: {}",
+            results[k]
+        );
+    }
+    // Refused by the kernel, latex stops with no error in its log: the
+    // reason is kpathsea's line on stderr ("latex: <file>: Permission
+    // denied"). TeX Live 2025 and older refuse it first, with a "!" line.
+    let refused = results[1]["error"].as_str().unwrap_or_default();
     assert!(
-        results[0]["error"].is_string() || results[0]["columns"].as_u64() <= Some(2),
+        refused.contains(&format!(": {path}: ")) || refused.contains("TeX: !"),
         "{}",
-        results[0]
+        results[1]
     );
-    assert!(results[1]["error"].is_string(), "{}", results[1]);
     assert!(results[2]["error"].is_string(), "{}", results[2]);
 }
 
@@ -313,6 +383,242 @@ fn dvipng_reads_no_image_outside_the_folder() {
         "{}",
         results[0]
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tex_cannot_read_a_pipe_the_renderer_was_given() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    if !tex_here("tex_cannot_read_a_pipe_the_renderer_was_given") {
+        return;
+    }
+    // A pipe that holds "secret", its writing end closed, open in the
+    // renderer as descriptor 9 (and in nothing else this test starts):
+    // as a pipe of Claude Code's would be, were it not closed at exec.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"secret").unwrap();
+    drop(writer);
+    let fd = reader.as_raw_fd();
+    let cache = fresh_cache();
+    let leak = r"\newread\zz\errmessage{READ[\pdfmdfivesum file{/proc/self/fd/9}]}";
+    let request = json!({ "items": [{ "latex": leak, "display": false }], "options": options() });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_typeset-render"));
+    command
+        .env("TMUX", "")
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: dup2 or fcntl alone, between fork and exec. dup2 leaves a
+    // descriptor that is 9 already as it is, close-on-exec.
+    unsafe {
+        command.pre_exec(move || {
+            let done = if fd == 9 {
+                libc::fcntl(9, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 9)
+            };
+            if done < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    drop(reader);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&cache);
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error = answer["results"][0]["error"].as_str().unwrap_or_default();
+    // The MD5 of "secret", were it read.
+    assert!(!error.contains("5EBE2294ECD0E0F08EAB7690D2A6EE69"), "{error}");
+    assert!(error.contains("READ[]"), "{error}");
+}
+
+#[test]
+fn a_package_linked_into_texmfhome_loads_and_opens_nothing_beside_it() {
+    if !tex_here("a_package_linked_into_texmfhome_loads_and_opens_nothing_beside_it") {
+        return;
+    }
+    // As a dotfiles folder does: the package in TEXMFHOME is a link to a
+    // file elsewhere in the home folder, beside the user's other files.
+    let home = fresh_cache();
+    let (tree, dotfiles) = (home.join("texmf/tex/latex/zzfoo"), home.join("dotfiles"));
+    for dir in [&tree, &dotfiles] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        dotfiles.join("zzfoo.sty"),
+        "\\ProvidesPackage{zzfoo}\n\\newcommand\\zzfoo{Z}\n",
+    )
+    .unwrap();
+    std::fs::write(dotfiles.join("notes.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink("../../../../dotfiles/zzfoo.sty", tree.join("zzfoo.sty")).unwrap();
+    let notes = dotfiles.join("notes.txt");
+    let leak = format!(
+        r"\newread\zz\errmessage{{READ[\pdffiledump length 6{{{}}}]}}",
+        notes.display()
+    );
+    let request = |items: Value| {
+        json!({ "items": items, "options": { "fg": "#4c4f69", "cell": "19x42", "packages": ["zzfoo"] } }).to_string()
+    };
+    let texmf = home.join("texmf");
+    let env = [("HOME", home.as_os_str()), ("TEXMFHOME", texmf.as_os_str())];
+    let cache = home.join("cache");
+    let health = run_with_env(&["--check"], &request(json!([])), &cache, &env);
+    let items = json!([
+        { "latex": r"\zzfoo", "display": false },
+        { "latex": r"\SI{3}{m}", "display": false },
+        { "latex": leak, "display": false },
+    ]);
+    let results = run_with_env(&[], &request(items), &cache, &env)["results"].clone();
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(health["tex"]["works"], true, "{health}");
+    assert_eq!(results[0]["engine"], "tex", "{}", results[0]);
+    assert_eq!(results[1]["engine"], "tex", "{}", results[1]);
+    // "secret" in hexadecimal, were it read (as it is where nothing limits
+    // what TeX reads).
+    let error = results[2]["error"].as_str().unwrap_or_default();
+    if cfg!(target_os = "linux") {
+        assert!(error.contains("READ[]"), "{}", results[2]);
+    }
+}
+
+#[test]
+fn a_package_of_several_files_loads_however_it_is_linked() {
+    if !tex_here("a_package_of_several_files_loads_however_it_is_linked") {
+        return;
+    }
+    // Packages whose .sty inputs a file of their own beside it: zzbar's
+    // folder linked into TEXMFHOME whole (as GNU stow does), zzbaz's files
+    // linked one by one, zzqux's one file linked alone into a folder that
+    // also holds a link to a private file, and zzhome in a TEXMFHOME at
+    // the home folder.
+    let home = fresh_cache();
+    let (latex, dotfiles) = (home.join("texmf/tex/latex"), home.join("dotfiles"));
+    let package = |folder: &std::path::Path, name: &str| {
+        std::fs::create_dir_all(folder).unwrap();
+        let sty = format!("\\ProvidesPackage{{{name}}}\n\\input{{{name}-defs.tex}}\n");
+        std::fs::write(folder.join(format!("{name}.sty")), sty).unwrap();
+        std::fs::write(
+            folder.join(format!("{name}-defs.tex")),
+            format!("\\newcommand\\{name}{{Y}}\n"),
+        )
+        .unwrap();
+    };
+    package(&dotfiles.join("zzbar"), "zzbar");
+    package(&dotfiles.join("zzbaz"), "zzbaz");
+    package(&home.join("tex/latex/zzhome"), "zzhome");
+    std::fs::create_dir_all(latex.join("zzbaz")).unwrap();
+    std::fs::write(
+        dotfiles.join("zzqux.sty"),
+        "\\ProvidesPackage{zzqux}\n\\newcommand\\zzqux{Q}\n",
+    )
+    .unwrap();
+    std::fs::write(dotfiles.join("notes.txt"), "secret").unwrap();
+    std::fs::write(home.join("private.txt"), "secret").unwrap();
+    let link = |target: &str, name: &str| std::os::unix::fs::symlink(target, latex.join(name)).unwrap();
+    link("../../../dotfiles/zzbar", "zzbar");
+    link("../../../../dotfiles/zzbaz/zzbaz.sty", "zzbaz/zzbaz.sty");
+    link("../../../../dotfiles/zzbaz/zzbaz-defs.tex", "zzbaz/zzbaz-defs.tex");
+    link("../../../dotfiles/zzqux.sty", "zzqux.sty");
+    link("../../../private.txt", "private.tex");
+    // "secret" in hexadecimal, were a file read.
+    let read = |file: &str| {
+        let leak = format!(r"\newread\zz\errmessage{{READ[\pdffiledump length 6{{{file}}}]}}");
+        json!({ "latex": leak, "display": false })
+    };
+    let request = |items: Value, packages: Value| {
+        json!({ "items": items, "options": { "fg": "#4c4f69", "cell": "19x42", "packages": packages } }).to_string()
+    };
+    let cache = home.join("cache");
+    let texmf = home.join("texmf");
+    let linked = [("HOME", home.as_os_str()), ("TEXMFHOME", texmf.as_os_str())];
+    let packages = json!(["zzbar", "zzbaz", "zzqux"]);
+    let health = run_with_env(&["--check"], &request(json!([]), packages.clone()), &cache, &linked);
+    let items = json!([
+        { "latex": r"\zzbar", "display": false },
+        { "latex": r"\zzbaz", "display": false },
+        { "latex": r"\zzqux", "display": false },
+        { "latex": r"\SI{3}{m}", "display": false },
+        read(&dotfiles.join("notes.txt").to_string_lossy()),
+        read("private.tex"),
+        read(&home.join("private.txt").to_string_lossy()),
+    ]);
+    let results = run_with_env(&[], &request(items, packages), &cache, &linked)["results"].clone();
+    let at_home = [("HOME", home.as_os_str()), ("TEXMFHOME", home.as_os_str())];
+    // Beside zzhome's folder, in a tree the run is not given.
+    let beside = home.join("tex/latex/notes.txt");
+    std::fs::write(&beside, "secret").unwrap();
+    let items = json!([
+        { "latex": r"\zzhome", "display": false },
+        read(&beside.to_string_lossy()),
+    ]);
+    let in_home = run_with_env(&[], &request(items, json!(["zzhome"])), &cache, &at_home)["results"].clone();
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(health["tex"]["works"], true, "{health}");
+    for result in [&results[0], &results[1], &results[2], &results[3], &in_home[0]] {
+        assert_eq!(result["engine"], "tex", "{result}");
+    }
+    if cfg!(target_os = "linux") {
+        for result in [&results[4], &results[5], &results[6], &in_home[1]] {
+            let error = result["error"].as_str().unwrap_or_default();
+            assert!(error.contains("READ[]"), "{result}");
+        }
+    }
+}
+
+#[test]
+fn a_font_with_only_a_metafont_source_is_drawn() {
+    if !pictures_here("a_font_with_only_a_metafont_source_is_drawn") {
+        return;
+    }
+    if !on_path("mktexpk") || !on_path("mf") || !tex_has("bbm.sty") {
+        eprintln!("note: a_font_with_only_a_metafont_source_is_drawn skipped, mktexpk, mf or bbm is missing");
+        return;
+    }
+    // Empty font caches: no bitmap of bbm made before, so dvipng and dvips
+    // have mktexpk make each, where a run may write.
+    let root = fresh_cache();
+    let (var, fonts) = (root.join("var"), root.join("fonts"));
+    for dir in [&var, &fonts] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let request = json!({
+        "items": [
+            // dvipng; at a size no other test asks for.
+            { "latex": r"\text{\font\x=bbm10 at 14.1pt \x 1R}", "display": false },
+            // dvips and Ghostscript.
+            { "latex": r"\begin{tikzcd} \mathbbm{1} \arrow[r] & B \end{tikzcd}", "display": true },
+        ],
+        "options": { "fg": "#4c4f69", "cell": "19x42", "packages": ["bbm"] },
+    })
+    .to_string();
+    let env = [("TEXMFVAR", var.as_os_str()), ("VARTEXFONTS", fonts.as_os_str())];
+    let made = run_with_env(&[], &request, &root.join("cache"), &env)["results"].clone();
+    // With no bitmap to be had (mktexnam fails), the picture is not drawn
+    // blank, nor in another font.
+    let none = [("MT_MKTEXNAM", OsStr::new("/bin/false")), env[0], env[1]];
+    let unmade = run_with_env(&[], &request, &root.join("cache-unmade"), &none)["results"].clone();
+    let written: Vec<_> = std::fs::read_dir(&fonts).unwrap().flatten().map(|e| e.path()).collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(inked(&made[0]) > 50, "{}", made[0]);
+    assert_eq!(made[1]["engine"], "tex", "{}", made[1]);
+    for k in [0, 1] {
+        assert!(
+            unmade[k]["error"].as_str().unwrap_or_default().contains("bbm10"),
+            "{k}: {}",
+            unmade[k]
+        );
+    }
+    assert!(written.is_empty(), "fonts made outside the run's folder: {written:?}");
 }
 
 #[test]
@@ -359,6 +665,41 @@ fn a_tikz_cd_diagram_draws_through_tex() {
         json!({ "fg": "#4c4f69", "cell": "19x42", "texFallback": false }),
     );
     assert!(off[0]["error"].as_str().unwrap().contains("texFallback"), "{}", off[0]);
+}
+
+#[test]
+fn a_ghostscript_that_fails_says_why_in_the_error_and_in_check() {
+    if !pictures_here("a_ghostscript_that_fails_says_why_in_the_error_and_in_check") {
+        return;
+    }
+    // A gs first on PATH that stops as ld.so does when it may not load a
+    // library: a formula never reaches it, a diagram does.
+    let folder = fresh_cache();
+    let bin = folder.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let why = "gs: error while loading shared libraries: libgs.so: cannot open shared object file";
+    let gs = bin.join("gs");
+    std::fs::write(&gs, format!("#!/bin/sh\necho '{why}' >&2\nexit 127\n")).unwrap();
+    std::fs::set_permissions(&gs, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let env = [("PATH", path.as_os_str())];
+    let cache = folder.join("cache");
+    let request = |items: Value| json!({ "items": items, "options": options() }).to_string();
+    let health = run_with_env(&["--check"], &request(json!([])), &cache, &env);
+    let diagram = json!([{ "latex": r"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}", "display": true }]);
+    let results = run_with_env(&[], &request(diagram), &cache, &env)["results"].clone();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(health["tex"]["works"], true, "{health}");
+    let problems = health["problems"].to_string();
+    assert!(
+        problems.contains(&format!("tikz-cd test failed: Ghostscript exited 127: {why}")),
+        "{health}"
+    );
+    let error = results[0]["error"].as_str().unwrap_or_default();
+    assert_eq!(error, format!("Ghostscript exited 127: {why}"), "{}", results[0]);
 }
 
 #[test]
