@@ -587,6 +587,15 @@ impl<'a> Tex<'a> {
         }
     }
 
+    /// This request keeping its pictures in `dir` (None: nowhere) and
+    /// making no format, for tests that must not touch the user's cache.
+    #[cfg(test)]
+    pub fn keeping_in(mut self, dir: Option<PathBuf>) -> Self {
+        self.cache_dir = dir;
+        self.format_dir = None;
+        self
+    }
+
     fn wait_for_formats(&self) {
         let builders = std::mem::take(&mut *lock(&self.builders));
         for builder in builders {
@@ -712,21 +721,11 @@ impl<'a> Tex<'a> {
                 Fit::Formula { display: *display },
                 latex,
                 || self.formula(latex, *display, false),
-                |error| format!("{ratex_error}; TeX: {error}"),
+                |error| after_ratex(ratex_error, error),
             ),
             Job::Diagram { latex, display } => {
-                if !self.cfg.tex_fallback {
-                    return ItemResult::failure("tikz-cd needs the TeX fallback, which texFallback turns off");
-                }
-                let missing = self.tools.missing_for_pictures();
-                if !missing.is_empty() {
-                    return ItemResult::failure(format!(
-                        "tikz-cd needs TeX Live, dvips and Ghostscript: {} not found",
-                        missing.join(", ")
-                    ));
-                }
-                if !self.tools.isolated {
-                    return ItemResult::failure(format!("tikz-cd needs TeX, which is off: {UNISOLATED}"));
+                if let Some(error) = self.diagram_blocked() {
+                    return ItemResult::failure(error);
                 }
                 if !has_package(&self.cfg.packages, "tikz-cd") {
                     return ItemResult::failure("tikz-cd is not installed");
@@ -762,6 +761,62 @@ impl<'a> Tex<'a> {
         }
     }
 
+    /// What `job` comes to without a TeX run, if that is known at once: a
+    /// picture the disk cache holds, or a tikz-cd diagram this request
+    /// cannot draw. None when TeX must run (always for a ```tikz block).
+    /// Never asks kpsewhich, which takes longer than RaTeX's whole batch:
+    /// a refusal on disk is filed under the packages it finds, and whether
+    /// tikz-cd is installed is left to the TeX run.
+    pub fn ready(&self, job: &Job) -> Option<ItemResult> {
+        match job {
+            Job::Formula {
+                latex,
+                display,
+                ratex_error,
+            } => self.kept("formula", Fit::Formula { display: *display }, latex, |error| {
+                after_ratex(ratex_error, error)
+            }),
+            Job::Diagram { latex, display } => match self.diagram_blocked() {
+                Some(error) => Some(ItemResult::failure(error)),
+                None => self.kept("diagram", Fit::Formula { display: *display }, latex, |e| e),
+            },
+            Job::Tikz { .. } => None,
+        }
+    }
+
+    /// Why this request cannot draw a tikz-cd diagram, short of whether
+    /// tikz-cd is installed.
+    fn diagram_blocked(&self) -> Option<String> {
+        if !self.cfg.tex_fallback {
+            return Some("tikz-cd needs the TeX fallback, which texFallback turns off".into());
+        }
+        let missing = self.tools.missing_for_pictures();
+        if !missing.is_empty() {
+            return Some(format!(
+                "tikz-cd needs TeX Live, dvips and Ghostscript: {} not found",
+                missing.join(", ")
+            ));
+        }
+        (!self.tools.isolated).then(|| format!("tikz-cd needs TeX, which is off: {UNISOLATED}"))
+    }
+
+    /// The picture the disk cache holds for `latex`, fitted to this
+    /// request; None when it holds none (an entry that will not decode is
+    /// none: it is made again).
+    fn kept(&self, kind: &str, fit: Fit, latex: &str, explain: impl Fn(String) -> String) -> Option<ItemResult> {
+        let display = match fit {
+            Fit::Formula { display } => display,
+            Fit::Block => true,
+        };
+        let key = cache::key(&self.key_parts(kind, display, latex, Value::Null));
+        let Kept::Drawn { png, depth, dpi } = cache::get(self.cache_dir.as_deref()?, &key)? else {
+            return None;
+        };
+        let png = base64::engine::general_purpose::STANDARD.decode(png).ok()?;
+        let ink = (Drawn { png, depth, dpi }).ink().ok()?;
+        Some(self.fit(&ink, dpi, fit, explain))
+    }
+
     /// `make`'s picture, from the disk cache when it holds it, fitted to
     /// this request's cell and width; a failure's text through `explain`.
     /// The cache keeps the picture before it is fitted, so a hit is fitted
@@ -775,7 +830,7 @@ impl<'a> Tex<'a> {
         fit: Fit,
         latex: &str,
         make: impl FnOnce() -> Result<Drawn, Failure>,
-        explain: impl FnOnce(String) -> String,
+        explain: impl Fn(String) -> String,
     ) -> ItemResult {
         let dir = self.cache_dir.as_deref();
         let display = match fit {
@@ -783,12 +838,8 @@ impl<'a> Tex<'a> {
             Fit::Block => true,
         };
         let picture_key = cache::key(&self.key_parts(kind, display, latex, Value::Null));
-        // An entry that will not decode is made again.
-        if let Some(Kept::Drawn { png, depth, dpi }) = dir.and_then(|dir| cache::get(dir, &picture_key))
-            && let Ok(png) = base64::engine::general_purpose::STANDARD.decode(png)
-            && let Ok(ink) = (Drawn { png, depth, dpi }).ink()
-        {
-            return self.fit(&ink, dpi, fit, explain);
+        if let Some(found) = self.kept(kind, fit, latex, &explain) {
+            return found;
         }
         let mut found: Vec<&String> = installed(&self.cfg.packages).names.iter().collect();
         found.sort();
@@ -1263,6 +1314,16 @@ fn user_first(macros: &str) -> String {
     seen.iter().map(|name| format!(r"\let{name}\relax")).collect()
 }
 
+/// The error of a formula RaTeX refused and TeX failed on: both reasons,
+/// or TeX's alone when RaTeX's is not known.
+fn after_ratex(ratex_error: &str, error: String) -> String {
+    if ratex_error.is_empty() {
+        format!("TeX: {error}")
+    } else {
+        format!("{ratex_error}; TeX: {error}")
+    }
+}
+
 /// The lines a formula's preamble adds to the built-in packages, or a
 /// tikz-cd diagram's: two preambles, two formats.
 fn formula_extra(diagram: bool) -> Vec<String> {
@@ -1440,10 +1501,12 @@ fn prune_formats(folder: &Path) {
     }
 }
 
-/// Why the test formula or diagram of `--check` gave no picture.
+/// Why the test formula or diagram of `--check` gave no picture. A
+/// deferred answer is no picture either: the test fails.
 fn probe_failure(probe: Result<ItemResult, Failure>) -> Option<String> {
     match probe {
         Ok(ItemResult::Failure { error }) | Err(Failure::Refused(error) | Failure::Passing(error)) => Some(error),
+        Ok(ItemResult::Deferred { .. }) => Some("deferred, not drawn".into()),
         Ok(ItemResult::Picture { .. } | ItemResult::Drawing { .. }) => None,
     }
 }
@@ -1655,6 +1718,15 @@ mod tests {
         );
         assert_eq!(found("dvips: Font cmr10 at 2400 not found; scaling 600 instead."), None);
         assert_eq!(found("mktexpk: Running mf-nowin -progname=mf ..."), None);
+    }
+
+    #[test]
+    fn a_check_whose_test_is_deferred_fails() {
+        use crate::protocol::ItemResult;
+        let failure = super::probe_failure(Ok(ItemResult::deferred("")));
+        assert_eq!(failure.as_deref(), Some("deferred, not drawn"));
+        let refused = super::probe_failure(Ok(ItemResult::failure("! Undefined control sequence.")));
+        assert_eq!(refused.as_deref(), Some("! Undefined control sequence."));
     }
 
     #[test]

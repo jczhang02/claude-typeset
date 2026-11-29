@@ -67,6 +67,23 @@ enum Plan {
     Tex(tex::Job),
 }
 
+/// With "deferTex", a formula's TeX job becomes a deferral the hooks send
+/// again in a call of its own, unless its answer is ready without TeX (a
+/// picture on disk). A ```tikz block and an item sent back for TeX keep
+/// their job.
+fn defer(plan: Plan, item: &protocol::Item, tex: &tex::Tex) -> Plan {
+    let Plan::Tex(job) = plan else {
+        return plan;
+    };
+    if item.to_tex || matches!(job, tex::Job::Tikz { .. }) {
+        return Plan::Tex(job);
+    }
+    Plan::Done(tex.ready(&job).unwrap_or_else(|| match &job {
+        tex::Job::Formula { ratex_error, .. } => ItemResult::deferred(ratex_error.clone()),
+        _ => ItemResult::deferred(""),
+    }))
+}
+
 fn plan_item(
     item: &protocol::Item,
     cfg: &Options,
@@ -110,6 +127,14 @@ fn plan_item(
             display: item.display,
         });
     }
+    if item.to_tex && tex.falls_back() {
+        // RaTeX refused it in the call that deferred it.
+        return Plan::Tex(tex::Job::Formula {
+            latex,
+            display: item.display,
+            ratex_error: item.ratex_error.clone(),
+        });
+    }
     match ratex_item(&latex, item.display, cfg, macros, fg, cell) {
         Ok(result) => Plan::Done(result),
         Err(error) if tex.falls_back() => Plan::Tex(tex::Job::Formula {
@@ -129,17 +154,27 @@ fn render(request: &Value) -> Value {
     let items = protocol::parse_items(request);
     let cell = detect::detect_cell(&cfg.cell);
     let fg = detect::detect_fg(&cfg.fg);
-    let colour = detect::rgb(&fg);
     // A diagram is text: only pictures need the CJK font.
     let pictured = |item: &&protocol::Item| item.kind != Kind::Diagram;
     if items.iter().filter(pictured).any(|item| fonts::needs_cjk(&item.latex)) || fonts::needs_cjk(&cfg.macros) {
         fonts::install(&cfg.cjk_font);
     }
-    let (macros, _) = ratex::user_macros(&cfg.macros);
     let tex = tex::Tex::new(&cfg, cell, &fg);
+    let results = answer(&items, &cfg, cell, &fg, &tex);
+
+    serde_json::to_value(Answer { cell, fg, results }).unwrap_or(Value::Null)
+}
+
+/// The results of `items`, in order, drawn in colour `fg`.
+fn answer(items: &[protocol::Item], cfg: &Options, cell: protocol::Cell, fg: &str, tex: &tex::Tex) -> Vec<ItemResult> {
+    let (macros, _) = ratex::user_macros(&cfg.macros);
+    let colour = detect::rgb(fg);
     let plans: Vec<Plan> = items
         .iter()
-        .map(|item| plan_item(item, &cfg, &macros, colour, cell, &tex))
+        .map(|item| {
+            let plan = plan_item(item, cfg, &macros, colour, cell, tex);
+            if cfg.defer_tex { defer(plan, item, tex) } else { plan }
+        })
         .collect();
     let jobs: Vec<tex::Job> = plans
         .iter()
@@ -149,7 +184,7 @@ fn render(request: &Value) -> Value {
         })
         .collect();
     let mut typeset = tex.run_all(&jobs).into_iter();
-    let results = plans
+    plans
         .into_iter()
         .map(|plan| match plan {
             Plan::Done(result) => result,
@@ -157,9 +192,7 @@ fn render(request: &Value) -> Value {
                 .next()
                 .unwrap_or_else(|| ItemResult::failure("renderer failed on this formula")),
         })
-        .collect();
-
-    serde_json::to_value(Answer { cell, fg, results }).unwrap_or(Value::Null)
+        .collect()
 }
 
 /// One formula through RaTeX alone, for the checks.
@@ -223,4 +256,112 @@ fn main() {
         }
     };
     println!("{answer}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CELL: protocol::Cell = protocol::Cell { width: 10, height: 22 };
+
+    /// A fresh folder for a test's pictures, never the user's cache.
+    fn picture_folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("typeset-defer-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn results(request: Value, folder: &std::path::Path) -> Vec<ItemResult> {
+        let cfg = protocol::parse_options(request.get("options").unwrap_or(&Value::Null));
+        let items = protocol::parse_items(&request);
+        let tex = tex::Tex::new(&cfg, CELL, "#000000").keeping_in(Some(folder.to_path_buf()));
+        answer(&items, &cfg, CELL, "#000000", &tex)
+    }
+
+    fn engine(result: &ItemResult) -> &str {
+        match result {
+            ItemResult::Picture { engine, .. } => engine,
+            _ => "",
+        }
+    }
+
+    /// With deferTex a batch answers its RaTeX formula and defers the ones
+    /// TeX must typeset (or refuses one at once that TeX cannot); sent back
+    /// with "engine": "tex" they are typeset by TeX, and a deferring call
+    /// then finds the picture on disk and answers it at once. Without
+    /// deferTex nothing is deferred.
+    #[test]
+    fn a_mixed_batch_answers_ratex_and_defers_tex() {
+        let marker = serde_json::to_value(ItemResult::deferred("why")).unwrap();
+        assert_eq!(marker, json!({ "deferred": true, "ratexError": "why" }));
+        assert_eq!(
+            serde_json::to_value(ItemResult::deferred("")).unwrap(),
+            json!({ "deferred": true })
+        );
+        let folder = picture_folder("mixed");
+        let si = format!(r"\SI{{{}.25}}{{\metre}}", std::process::id());
+        let cd = r"\begin{tikzcd} A \arrow[r] & B_{deferred} \end{tikzcd}";
+        let items = json!([
+            { "latex": r"\frac{a}{b}", "display": false },
+            { "latex": si, "display": false },
+            { "latex": cd, "display": true },
+        ]);
+        let options = json!({ "fg": "#000000", "cell": "10x22", "deferTex": true });
+        let deferring = results(json!({ "items": items, "options": options }), &folder);
+        assert_eq!(engine(&deferring[0]), "ratex", "{deferring:?}");
+
+        let tools = tex::Tools::find();
+        // Without Landlock, TeX is off on Linux.
+        let falls_back = tools.latex && tools.dvipng && tools.isolated;
+        match &deferring[1] {
+            ItemResult::Deferred { deferred, ratex_error } => {
+                assert!(falls_back && *deferred && !ratex_error.is_empty(), "{deferring:?}");
+            }
+            ItemResult::Failure { .. } => assert!(!falls_back, "{deferring:?}"),
+            other => panic!("not deferred: {other:?}"),
+        }
+        let draws_diagrams = tools.latex && tools.dvips && tools.gs && tools.isolated;
+        match &deferring[2] {
+            ItemResult::Deferred { ratex_error, .. } => assert!(draws_diagrams && ratex_error.is_empty()),
+            ItemResult::Failure { error } => assert!(
+                !draws_diagrams && (error.contains("not found") || error.contains("Landlock")),
+                "{error}"
+            ),
+            other => panic!("not deferred: {other:?}"),
+        }
+
+        let plain = json!({ "fg": "#000000", "cell": "10x22" });
+        let ratex_alone = results(json!({ "items": [items[0].clone()], "options": plain }), &folder);
+        assert_eq!(engine(&ratex_alone[0]), "ratex");
+        let ItemResult::Deferred { ratex_error, .. } = &deferring[1] else {
+            eprintln!("note: no latex, dvipng or Landlock here, the TeX half skipped");
+            std::fs::remove_dir_all(&folder).unwrap();
+            return;
+        };
+        let sent_back = json!([
+            { "latex": si, "display": false, "engine": "tex", "ratexError": ratex_error },
+            { "latex": r"\nosuchcommand", "display": false, "engine": "tex", "ratexError": "RaTeX said no" },
+            { "latex": "x", "display": false, "engine": "tex" },
+        ]);
+        let typeset = results(json!({ "items": sent_back, "options": options }), &folder);
+        assert_eq!(engine(&typeset[0]), "tex", "{typeset:?}");
+        match &typeset[1] {
+            ItemResult::Failure { error } => assert!(error.starts_with("RaTeX said no; TeX: !"), "{error}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        // Sent back, even a formula RaTeX draws goes to TeX.
+        assert_eq!(engine(&typeset[2]), "tex", "{typeset:?}");
+
+        let again = results(json!({ "items": items, "options": options }), &folder);
+        assert_eq!(
+            format!("{:?}", again[1]),
+            format!("{:?}", typeset[0]),
+            "on disk: answered at once"
+        );
+        let whole = results(json!({ "items": [items[1].clone()], "options": plain }), &folder);
+        assert_eq!(engine(&whole[0]), "tex", "{whole:?}");
+        assert!(!whole.iter().any(|r| matches!(r, ItemResult::Deferred { .. })));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
