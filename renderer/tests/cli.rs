@@ -263,6 +263,56 @@ fn a_package_formula_falls_back_to_tex() {
     assert!((7..=9).contains(&on[0]["columns"].as_u64().unwrap()), "{}", on[0]);
 }
 
+/// A format holds every file its preamble loaded, not only the packages it
+/// names: when a file a user's package reads changes, the next formula is
+/// typeset with the new one, as it would be without a format.
+#[test]
+fn a_changed_file_a_package_reads_is_seen_through_the_format() {
+    if !tex_here("a_changed_file_a_package_reads_is_seen_through_the_format") {
+        return;
+    }
+    let cache = fresh_cache();
+    let home = cache.join("texmf");
+    let package = home.join("tex/latex/tsdeps");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("tsdeps.sty"), "\\input{tsdeps-inner.tex}\n").unwrap();
+    let inner = package.join("tsdeps-inner.tex");
+    let columns = |value: &str| {
+        let request = json!({
+            "items": [{ "latex": format!(r"\SI{{{value}}}{{\metre}} \tsval"), "display": false }],
+            "options": { "fg": "#4c4f69", "cell": "19x42", "packages": ["tsdeps"] },
+        });
+        let answer = run_with_env(&[], &request.to_string(), &cache, &[("TEXMFHOME", home.as_os_str())]);
+        let result = &answer["results"][0];
+        assert_eq!(result["engine"], "tex", "{result}");
+        result["columns"].as_u64().unwrap()
+    };
+    std::fs::write(&inner, "\\newcommand\\tsval{1}\n").unwrap();
+    // The first request makes the format, the second is drawn from it.
+    let narrow = columns("901");
+    assert_eq!(columns("902"), narrow);
+    let formats = std::fs::read_dir(cache.join("typeset/fmt")).map_or(0, |listing| {
+        listing
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "fmt"))
+            .count()
+    });
+    if formats == 0 {
+        eprintln!("note: no format was made (no latex.fmt?), its dependency test skipped");
+        let _ = std::fs::remove_dir_all(&cache);
+        return;
+    }
+    // Longer, so the change shows in the size whatever the clock.
+    std::fs::write(&inner, "\\newcommand\\tsval{1111111111111111111111111111111}\n").unwrap();
+    let wide = columns("903");
+    assert!(
+        wide > narrow + 20,
+        "the new definition is used: {narrow} then {wide} columns"
+    );
+    assert_eq!(columns("904"), wide, "and the format made again");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn ink_beside_the_box_is_kept() {
     // \mathclap's ink stands out of a box of no width: the old backend drew
