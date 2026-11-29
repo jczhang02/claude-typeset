@@ -1,6 +1,6 @@
 [package]
 name = "typeset-render"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2024"
 license = "MIT"
 description = "Renders the LaTeX in Claude Code replies to PNG pictures that fill whole terminal cells"
