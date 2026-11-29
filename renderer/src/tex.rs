@@ -11,7 +11,7 @@
 //! the same arithmetic, its baseline on the text baseline.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::cache;
 use crate::fit::{self, Ink, MAX_PIXELS, SUPERSAMPLE};
 use crate::protocol::{Cell, ItemResult, MAX_BOX, MIN_SCALE, Options};
-use crate::sandbox::{self, Outcome, Workdir};
+use crate::sandbox::{self, Outcome, Reads, Workdir};
 
 /// One formula's latex run; a run that takes longer is the formula's fault.
 const FORMULA_TIMEOUT: Duration = Duration::from_secs(6);
@@ -40,8 +40,14 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const PARALLEL: usize = 4;
 /// Part of every cache key: raise it when the preamble or the way a
-/// picture is made changes, so no picture of the old one is reused.
-const REVISION: u32 = 4;
+/// picture is made changes, so no picture of the old one is reused (6:
+/// runs are kept to their files, so no picture of a file a formula read
+/// before is shown again; 5 was taken by a build without that limit; 7:
+/// a font with only a Metafont source was drawn blank by builds of 6).
+const REVISION: u32 = 7;
+/// Why TeX is off where nothing keeps its runs from reading any file.
+const UNISOLATED: &str = "this kernel has no Landlock (Linux 5.13 or later, turned on), \
+                          which keeps a TeX run from reading files outside its folder";
 const LOG_READ: u64 = 4 * 1024 * 1024;
 /// A ```tikz block is at most this many rows tall.
 pub const TIKZ_ROWS: u32 = 80;
@@ -152,6 +158,9 @@ pub struct Tools {
     pub dvipng: bool,
     pub dvips: bool,
     pub gs: bool,
+    /// Whether a run can be kept to its files (see sandbox::isolates):
+    /// without it TeX is off.
+    pub isolated: bool,
 }
 
 impl Tools {
@@ -161,6 +170,7 @@ impl Tools {
             dvipng: sandbox::on_path("dvipng"),
             dvips: sandbox::on_path("dvips"),
             gs: sandbox::on_path("gs"),
+            isolated: sandbox::isolates(),
         }
     }
 
@@ -179,11 +189,23 @@ pub fn is_diagram(latex: &str) -> bool {
     DIAGRAM.is_match(latex)
 }
 
-/// Which of the files the preamble may load this TeX installation has:
-/// one kpsewhich call per process (a process serves one request, so one
-/// set of user packages), made only when TeX is needed.
-fn installed(user_packages: &[String]) -> &'static HashSet<String> {
-    static FOUND: OnceLock<HashSet<String>> = OnceLock::new();
+/// What this TeX installation has of the files the preamble may load,
+/// and where its trees are.
+struct Installed {
+    /// The names of those found (siunitx.sty, c70gbsn.fd...).
+    names: HashSet<String>,
+    /// What a TeX run may read besides its folder and the system's
+    /// programs: the TeX trees and the texmf.cnf files kpathsea reads,
+    /// and the files found.
+    reads: Vec<PathBuf>,
+}
+
+/// Which of the files the preamble may load this TeX installation has,
+/// and where its trees are: one kpsewhich call per process (a process
+/// serves one request, so one set of user packages), made only when TeX
+/// is needed.
+fn installed(user_packages: &[String]) -> &'static Installed {
+    static FOUND: OnceLock<Installed> = OnceLock::new();
     FOUND.get_or_init(|| {
         let mut files: Vec<String> = PACKAGES
             .iter()
@@ -193,28 +215,111 @@ fn installed(user_packages: &[String]) -> &'static HashSet<String> {
             .chain(user_packages.iter().map(|name| format!("{name}.sty")))
             .collect();
         files.dedup();
-        kpsewhich(&files)
+        let users: HashSet<String> = user_packages.iter().map(|name| format!("{name}.sty")).collect();
+        kpsewhich(&files, &users)
     })
 }
 
+/// Between the folders of texmf.cnf and the TeX trees in what kpsewhich
+/// expands: no path, as each of those is absolute.
+const TREES_MARK: &str = "typeset-trees";
+
 /// The names of those of `files` kpsewhich finds (it exits 1 when any one
-/// is missing, so its answer is read whatever the exit status).
-fn kpsewhich(files: &[String]) -> HashSet<String> {
+/// is missing, so its answer is read whatever the exit status), and what a
+/// TeX run reads (see `tex_reads`), asked in the same call; for those in
+/// `users` (the user's packages), the files beside them too (see
+/// `beside`). kpsewhich itself reads anything: it is given no text from a
+/// reply.
+fn kpsewhich(files: &[String], users: &HashSet<String>) -> Installed {
     let Ok(dir) = Workdir::new() else {
-        return HashSet::new();
+        return Installed {
+            names: HashSet::new(),
+            reads: Vec::new(),
+        };
     };
-    let mut argv = vec!["kpsewhich", "-engine=pdftex"];
+    // Printed first, on one line, joined by colons. TEXMF holds the
+    // system's and the user's trees, the formats among them; VARTEXFONTS
+    // holds fonts made before.
+    let expand = format!("-expand-braces=$TEXMFCNF:{TREES_MARK}:$TEXMF:$TEXMFSYSVAR:$TEXMFVAR:$VARTEXFONTS");
+    let mut argv = vec!["kpsewhich", "-engine=pdftex", &expand];
     argv.extend(files.iter().map(String::as_str));
-    sandbox::run(&argv, &dir.path, TOOL_TIMEOUT, Some("out"));
+    sandbox::run(&argv, &dir.path, TOOL_TIMEOUT, Some("out"), Reads::Anything);
     let out = sandbox::read_text(&dir.file("out"), 1 << 20).unwrap_or_default();
-    out.lines()
-        .filter_map(|line| Path::new(line.trim()).file_name())
+    let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    let mut reads = lines
+        .next_if(|line| line.contains(TREES_MARK))
+        .map(tex_reads)
+        .unwrap_or_default();
+    let found: Vec<&Path> = lines.map(Path::new).collect();
+    let names = found
+        .iter()
+        .filter_map(|file| file.file_name())
         .map(|name| name.to_string_lossy().into_owned())
-        .collect()
+        .collect();
+    // Each file found is given as well, where it really is: a package
+    // linked into TEXMFHOME from elsewhere (a dotfiles folder) is read
+    // there, outside every tree, as is one in a tree sandbox.rs leaves
+    // out (TEXMFHOME at the home folder).
+    reads.extend(found.iter().filter_map(|file| file.canonicalize().ok()));
+    let theirs = found.iter().filter(|file| {
+        file.file_name()
+            .is_some_and(|name| users.contains(&*name.to_string_lossy()))
+    });
+    reads.extend(theirs.flat_map(|file| beside(file)));
+    reads.sort();
+    reads.dedup();
+    Installed { names, reads }
+}
+
+/// What a user's package `file` (where kpsewhich found it) may load
+/// beside it, as a .sty that inputs a .def or .cfg of its own does: the
+/// folder it was found in, where that really is (a package folder linked
+/// into TEXMFHOME, as GNU stow makes it, or one in a TEXMFHOME at the home
+/// folder, which the trees leave out), and each link in that folder to a
+/// file beside the package's own (its files linked one by one). Not the
+/// folder a link to the package leads to: a package linked alone from a
+/// dotfiles folder would open all of that folder. Nor a link in its
+/// folder that leads anywhere else (a private file linked in beside it).
+fn beside(file: &Path) -> Vec<PathBuf> {
+    let (Some(Ok(folder)), Ok(real)) = (file.parent().map(Path::canonicalize), file.canonicalize()) else {
+        return Vec::new();
+    };
+    let links: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| entry.path().canonicalize().ok())
+        .filter(|target| target.is_file() && target.parent() == real.parent())
+        .collect();
+    std::iter::once(folder).chain(links).collect()
+}
+
+/// What a TeX run may read, from kpsewhich's expansion of
+/// `$TEXMFCNF:typeset-trees:<trees>`: the texmf.cnf in each folder of
+/// TEXMFCNF (which lists /, /usr and /usr/bin, so never those folders
+/// whole), and each tree that exists. sandbox.rs leaves out any that holds
+/// the home or temporary folder.
+fn tex_reads(expanded: &str) -> Vec<PathBuf> {
+    let (cnf, trees) = expanded.split_once(TREES_MARK).unwrap_or_default();
+    // An entry may start with !! (search ls-R only) and hold // or ..
+    // (//var/lib/texmf); one that does not exist is left out.
+    let found = |entry: &str| {
+        let path = Path::new(entry.trim_start_matches("!!"));
+        path.is_absolute().then(|| path.canonicalize().ok()).flatten()
+    };
+    let configs = cnf.split(':').filter_map(found).map(|folder| folder.join("texmf.cnf"));
+    let mut reads: Vec<PathBuf> = configs
+        .filter(|file| file.is_file())
+        .chain(trees.split(':').filter_map(found))
+        .collect();
+    reads.sort();
+    reads.dedup();
+    reads
 }
 
 pub fn has_package(user_packages: &[String], name: &str) -> bool {
-    installed(user_packages).contains(&format!("{name}.sty"))
+    installed(user_packages).names.contains(&format!("{name}.sty"))
 }
 
 /// The first TeX "!" line, with the undefined name when there is one.
@@ -363,7 +468,14 @@ impl<'a> Tex<'a> {
 
     /// Whether a formula RaTeX refused goes to TeX.
     pub fn falls_back(&self) -> bool {
-        self.cfg.tex_fallback && self.tools.latex && self.tools.dvipng
+        self.cfg.tex_fallback && self.tools.latex && self.tools.dvipng && self.tools.isolated
+    }
+
+    /// What this request's TeX runs may read besides their folder and the
+    /// system's programs: the TeX trees, texmf.cnf files and the package
+    /// files kpsewhich found. Any other folder a run reads is added here.
+    fn reads(&self) -> Vec<PathBuf> {
+        installed(&self.cfg.packages).reads.clone()
     }
 
     /// The results of `jobs`, in order, a few side by side.
@@ -419,6 +531,9 @@ impl<'a> Tex<'a> {
                         missing.join(", ")
                     ));
                 }
+                if !self.tools.isolated {
+                    return ItemResult::failure(format!("tikz-cd needs TeX, which is off: {UNISOLATED}"));
+                }
                 if !has_package(&self.cfg.packages, "tikz-cd") {
                     return ItemResult::failure("tikz-cd is not installed");
                 }
@@ -440,6 +555,9 @@ impl<'a> Tex<'a> {
                         "tikz pictures need TeX Live and Ghostscript: {} not found",
                         missing.join(", ")
                     ));
+                }
+                if !self.tools.isolated {
+                    return ItemResult::failure(format!("tikz pictures need TeX, which is off: {UNISOLATED}"));
                 }
                 let parsed = match parse_tikz(source, &self.cfg.packages) {
                     Ok(parsed) => parsed,
@@ -468,7 +586,7 @@ impl<'a> Tex<'a> {
         if let Some(hit) = cache::get(&picture_key) {
             return hit;
         }
-        let mut found: Vec<&String> = installed(&self.cfg.packages).iter().collect();
+        let mut found: Vec<&String> = installed(&self.cfg.packages).names.iter().collect();
         found.sort();
         let refusal_key = cache::key(&self.key_parts(kind, display, latex, json!(found)));
         if let Some(hit) = cache::get(&refusal_key) {
@@ -530,7 +648,7 @@ impl<'a> Tex<'a> {
     /// The preamble, up to and with \begin{document}; `extra` lines come
     /// after the built-in packages.
     fn preamble(&self, extra: &[String]) -> String {
-        let have = installed(&self.cfg.packages);
+        let have = &installed(&self.cfg.packages).names;
         let has = |name: &str| have.contains(&format!("{name}.sty"));
         let mut lines = vec![r"\documentclass[10pt]{article}".to_string()];
         for (name, options) in PACKAGES {
@@ -586,7 +704,7 @@ impl<'a> Tex<'a> {
     /// The CJK environment around `text` when it has CJK and CJKutf8 is
     /// there: Korean for Hangul, Japanese for kana, else Simplified Chinese.
     fn cjk(&self, text: &str) -> (String, String) {
-        let have = installed(&self.cfg.packages);
+        let have = &installed(&self.cfg.packages).names;
         if !crate::fonts::needs_cjk(text) || !have.contains("CJKutf8.sty") {
             return (String::new(), String::new());
         }
@@ -609,7 +727,7 @@ impl<'a> Tex<'a> {
     /// The colour the picture is drawn in: xcolor writes its own colour,
     /// which makes dvipng ignore -fg, so it is set in the document too.
     fn colour(&self) -> String {
-        if installed(&self.cfg.packages).contains("xcolor.sty") {
+        if installed(&self.cfg.packages).names.contains("xcolor.sty") {
             format!(r"\color[HTML]{{{}}}", self.fg)
         } else {
             String::new()
@@ -641,7 +759,7 @@ impl<'a> Tex<'a> {
             "-halt-on-error",
             "f.tex",
         ];
-        let outcome = sandbox::run(&argv, &dir.path, limit, None);
+        let outcome = sandbox::run(&argv, &dir.path, limit, None, Reads::Tex(&self.reads()));
         let log = sandbox::read_text(&dir.file("f.log"), LOG_READ).unwrap_or_default();
         match outcome {
             Outcome::TimedOut if by_budget => Err(Failure::Passing(
@@ -653,7 +771,13 @@ impl<'a> Tex<'a> {
             _ if first_error(&log).is_some() => Err(Failure::Refused(first_error(&log).unwrap_or_default())),
             Outcome::Signalled => Err(Failure::Refused("TeX stopped at its memory or file size limit".into())),
             Outcome::Exited(0) => Ok(log),
-            Outcome::Exited(code) => Err(Failure::Refused(format!("latex exited {code}"))),
+            // Stopped before it wrote an error to the log: a file it may not
+            // open (kpathsea's "latex: /etc/hostname: Permission denied"), a
+            // format it cannot make. The reason is on stderr.
+            Outcome::Exited(code) => Err(Failure::Refused(match last_line(dir) {
+                Some(reason) => format!("latex exited {code}: {reason}{}", package_hint(&reason)),
+                None => format!("latex exited {code}"),
+            })),
         }
     }
 
@@ -708,7 +832,9 @@ impl<'a> Tex<'a> {
             self.diagram_ink(&dir, dpi, dp + border)?
         } else {
             // dvipng reads the image a PSfile special names itself, from
-            // any path: openin_any=p binds TeX alone.
+            // any path it may read: Landlock keeps it from most, but not
+            // from the TeX trees or the system's files, and is missing on
+            // macOS.
             let dvi = std::fs::read(dir.file("f.dvi")).map_err(|_| Failure::Refused("TeX made no page".into()))?;
             match specials(&dvi) {
                 Some(found) if !found.iter().any(|special| loads_a_file(special)) => {}
@@ -748,10 +874,17 @@ impl<'a> Tex<'a> {
             "p%d.png",
             "f.dvi",
         ];
-        let outcome = sandbox::run(&argv, &dir.path, TOOL_TIMEOUT, Some("dvipng.out"));
+        let outcome = sandbox::run(
+            &argv,
+            &dir.path,
+            TOOL_TIMEOUT,
+            Some("dvipng.out"),
+            Reads::Tex(&self.reads()),
+        );
         if !outcome.ok() {
-            return Err(Failure::Passing(format!("dvipng {outcome}")));
+            return Err(tool_failed("dvipng", outcome, dir));
         }
+        missing_font(dir)?;
         static DEPTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[1[^\[\]]*?depth=(-?\d+)").unwrap());
         let out = sandbox::read_text(&dir.file("dvipng.out"), 1 << 20).unwrap_or_default();
         let depth: i64 = DEPTH
@@ -785,15 +918,18 @@ impl<'a> Tex<'a> {
     /// Page 1 of f.dvi through dvips (-R2: no shell, no absolute paths) and
     /// Ghostscript (-dSAFER), as a PNG with a transparent background.
     fn ghostscript(&self, dir: &Workdir, dpi: f64) -> Result<Vec<u8>, Failure> {
+        let reads = self.reads();
         let dvips = sandbox::run(
             &["dvips", "-q", "-R2", "-o", "f.ps", "f.dvi"],
             &dir.path,
             TOOL_TIMEOUT,
             None,
+            Reads::Tex(&reads),
         );
         if !dvips.ok() {
-            return Err(Failure::Passing(format!("dvips {dvips}")));
+            return Err(tool_failed("dvips", dvips, dir));
         }
+        missing_font(dir)?;
         let resolution = format!("-r{dpi}");
         let gs = sandbox::run(
             &[
@@ -813,9 +949,10 @@ impl<'a> Tex<'a> {
             &dir.path,
             TOOL_TIMEOUT,
             None,
+            Reads::Tex(&reads),
         );
         if !gs.ok() {
-            return Err(Failure::Passing(format!("Ghostscript {gs}")));
+            return Err(tool_failed("Ghostscript", gs, dir));
         }
         std::fs::read(dir.file("p1.png")).map_err(|_| Failure::Passing("Ghostscript drew nothing".into()))
     }
@@ -914,14 +1051,30 @@ fn user_first(macros: &str) -> String {
     seen.iter().map(|name| format!(r"\let{name}\relax")).collect()
 }
 
+/// Why the test formula or diagram of `--check` gave no picture.
+fn probe_failure(probe: Result<ItemResult, Failure>) -> Option<String> {
+    match probe {
+        Ok(ItemResult::Failure { error }) | Err(Failure::Refused(error) | Failure::Passing(error)) => Some(error),
+        Ok(ItemResult::Picture { .. } | ItemResult::Drawing { .. }) => None,
+    }
+}
+
 /// What `--check` reports about TeX: the tools, tikz-cd, the user's
-/// packages TeX lacks, and a test formula through TeX.
+/// packages TeX lacks, TeX turned off for want of Landlock, a test
+/// formula through TeX, and a test diagram through dvips and Ghostscript,
+/// which a formula never reaches (a gs whose libraries a run may not
+/// load fails there alone).
 pub fn health(cfg: &Options, cell: Cell, fg: &str) -> (Value, Vec<String>) {
     let tools = Tools::find();
     let mut problems = Vec::new();
     let mut tikz_cd = false;
     let mut works = Value::Null;
-    if tools.latex {
+    if tools.latex && !tools.isolated {
+        // Not "on" in /typeset status: no formula goes to TeX.
+        works = Value::Bool(false);
+        problems.push(format!("TeX fallback is off: {UNISOLATED}"));
+    }
+    if tools.latex && tools.isolated {
         tikz_cd = has_package(&cfg.packages, "tikz-cd");
         for name in REQUIRED {
             if !has_package(&cfg.packages, name) {
@@ -937,11 +1090,13 @@ pub fn health(cfg: &Options, cell: Cell, fg: &str) -> (Value, Vec<String>) {
             let tex = Tex::new(cfg, cell, fg);
             let probe = tex.formula("x^2", false, false);
             works = Value::Bool(matches!(probe, Ok(ItemResult::Picture { .. })));
-            match probe {
-                Ok(ItemResult::Failure { error }) | Err(Failure::Refused(error) | Failure::Passing(error)) => {
-                    problems.push(format!("TeX fallback test failed: {error}"));
+            if let Some(error) = probe_failure(probe) {
+                problems.push(format!("TeX fallback test failed: {error}"));
+            } else if tikz_cd && tools.dvips && tools.gs {
+                let probe = tex.formula(r"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}", true, true);
+                if let Some(error) = probe_failure(probe) {
+                    problems.push(format!("tikz-cd test failed: {error}"));
                 }
-                Ok(ItemResult::Picture { .. } | ItemResult::Drawing { .. }) => {}
             }
         }
     }
@@ -957,6 +1112,65 @@ pub fn health(cfg: &Options, cell: Cell, fg: &str) -> (Value, Vec<String>) {
         "works": works,
     });
     (report, problems)
+}
+
+/// Why `tool` (dvipng, dvips, Ghostscript) gave no picture: how it ended,
+/// and when it exited, the last line it printed to stderr. An exit status
+/// alone does not say that ld.so could not load its libraries (127) or
+/// what Ghostscript stopped at.
+fn tool_failed(tool: &str, outcome: Outcome, dir: &Workdir) -> Failure {
+    Failure::Passing(match (outcome, last_line(dir)) {
+        (Outcome::Exited(_), Some(reason)) => format!("{tool} {outcome}: {reason}"),
+        _ => format!("{tool} {outcome}"),
+    })
+}
+
+/// The last line the last run in `dir` printed to stderr, cut to a length
+/// an error shows whole.
+/// What to do when TeX may not open a package file: one of the user's
+/// packages loads another of theirs that `packages` does not list, so no
+/// rule lets TeX read it.
+fn package_hint(reason: &str) -> &'static str {
+    if reason.ends_with("Permission denied") && reason.contains(".sty:") {
+        " (a package of yours that another loads must be listed in packages too)"
+    } else {
+        ""
+    }
+}
+
+fn last_line(dir: &Workdir) -> Option<String> {
+    let stderr = sandbox::read_text(&dir.file(sandbox::STDERR), LOG_READ)?;
+    let line = stderr.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    Some(crate::protocol::printable(line).chars().take(200).collect())
+}
+
+/// A font the last run in `dir`, dvipng or dvips, found no bitmap for and
+/// could not make (a font with only a Metafont source, when mktexpk is
+/// off or fails): dvipng leaves its glyphs blank and dvips draws them in
+/// cmr10 or leaves them blank, and both exit 0, saying so only on stderr.
+/// Such a picture is wrong, so it is not drawn and not kept.
+fn missing_font(dir: &Workdir) -> Result<(), Failure> {
+    let stderr = sandbox::read_text(&dir.file(sandbox::STDERR), LOG_READ).unwrap_or_default();
+    match missing_font_in(&stderr) {
+        Some(font) => Err(Failure::Passing(format!(
+            "no bitmap of the font {font} could be found or made"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The font dvipng's or dvips's `stderr` says it drew blank or in another
+/// font. A bitmap at another size, scaled, is drawn.
+fn missing_font_in(stderr: &str) -> Option<&str> {
+    // dvipng: "font bbm10 at 2400 dpi not found, characters will be left
+    // blank", "font X not found, using Y at 600 dpi instead" (not "using
+    // 600 dpi instead"); dvips: "PK font bbm10 not found; using cmr10",
+    // "Font bbm10 not found; characters will be left blank.".
+    static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)font (\S+)(?: at \d+(?: dpi)?)? not found[,;] (?:characters will be left blank|using [^\d\s])")
+            .unwrap()
+    });
+    Some(MISSING.captures(stderr)?.get(1)?.as_str())
 }
 
 /// Whether dvipng would read a file for this special: PSfile= (any case)
@@ -1013,6 +1227,57 @@ fn specials(dvi: &[u8]) -> Option<Vec<&[u8]>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_package_file_tex_may_not_read_says_to_list_it() {
+        let denied = "latex: /home/u/texmf/tex/latex/dep/dep.sty: Permission denied";
+        assert!(super::package_hint(denied).contains("packages"));
+        assert_eq!(super::package_hint("latex: /etc/hostname: Permission denied"), "");
+        assert_eq!(super::package_hint("latex: dep.sty: No such file"), "");
+    }
+
+    #[test]
+    fn a_font_drawn_blank_or_in_another_font_is_found_on_stderr() {
+        let found = super::missing_font_in;
+        assert_eq!(
+            found("dvipng warning: font bbm10 at 2400 dpi not found, characters will be left blank"),
+            Some("bbm10")
+        );
+        assert_eq!(
+            found("dvipng warning: font bbm7 not found, using cmr10 at 600 dpi instead"),
+            Some("bbm7")
+        );
+        assert_eq!(found("dvips: PK font bbm10 not found; using cmr10"), Some("bbm10"));
+        assert_eq!(
+            found("dvips: Font ccr10 not found; characters will be left blank."),
+            Some("ccr10")
+        );
+        // Another size, scaled: drawn.
+        assert_eq!(
+            found("dvipng warning: font cmr10 at 2400 dpi not found, using 600 dpi instead"),
+            None
+        );
+        assert_eq!(found("dvips: Font cmr10 at 2400 not found; scaling 600 instead."), None);
+        assert_eq!(found("mktexpk: Running mf-nowin -progname=mf ..."), None);
+    }
+
+    #[test]
+    fn a_run_reads_the_texmf_cnf_of_a_folder_not_the_folder() {
+        let root = std::env::temp_dir().join(format!("typeset-reads-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("web2c")).unwrap();
+        std::fs::create_dir_all(root.join("tree")).unwrap();
+        std::fs::write(root.join("web2c/texmf.cnf"), "").unwrap();
+        let root = root.canonicalize().unwrap();
+        // As kpsewhich expands it: TEXMFCNF lists /, /usr/bin and folders
+        // that are not there; a tree may start with !! or hold //.
+        let expanded = format!(
+            "/:/usr/bin:{0}/web2c:/no/such/web2c:{1}:!!{0}//tree:relative:/no/such/tree",
+            root.display(),
+            super::TREES_MARK
+        );
+        let reads = super::tex_reads(&expanded);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(reads, [root.join("tree"), root.join("web2c/texmf.cnf")]);
+    }
 
     #[test]
     fn the_specials_of_a_dvi_are_read() {

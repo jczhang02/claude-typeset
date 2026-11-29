@@ -49,11 +49,14 @@ formulas.
   pasted standalone document loses its `\documentclass` and `document`
   wrapper. The allow-list is a policy, not the safety boundary.
 - Safety by isolation instead of command filtering (the tikz-cd option filter
-  is removed): `-no-shell-escape`, `openin_any=p`, `openout_any=p`, a fresh
-  temporary folder per run, its own process group, a time limit (6 s for a
-  formula's latex, 20 s for a TikZ picture's, 10 s for each other tool, 30 s
-  for all TeX runs of one request), a 1 GiB memory limit and output size
-  caps (16 MiB per file, 64 MiB per folder, 4 MiB of log).
+  is removed): `-no-shell-escape`, `openout_any=p`, on Linux Landlock rules
+  that let a run read only TeX's trees, the system's files and its own
+  folder and write only there (`openin_any=p` limited reading up to TeX
+  Live 2025; macOS has no read limit yet), a fresh temporary folder per
+  run, its own process group, a time limit (6 s for a formula's latex, 20 s
+  for a TikZ picture's, 10 s for each other tool, 30 s for all TeX runs of
+  one request), a 1 GiB memory limit and output size caps (16 MiB per file,
+  64 MiB per folder, 4 MiB of log).
 - Drawn through dvips and Ghostscript `-dSAFER`, in the terminal foreground
   colour on a transparent background, scaled down to the terminal width, at most
   80 rows (`black` is redefined to the foreground colour). Without TeX Live

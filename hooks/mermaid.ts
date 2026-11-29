@@ -22,7 +22,7 @@
 // The renderer has the last word on what is a tree; this check only spares
 // it the flowcharts that plainly are not.
 
-import { stringWidth } from './layout'
+import { stringWidth, UNSAFE } from './layout'
 import { layoutReport, renderMermaidASCII, type AsciiLayoutReport } from './vendor/mermaid-ascii.js'
 
 export type DiagramRole = 'text' | 'border' | 'edge' | 'label' | 'dim'
@@ -127,9 +127,6 @@ function kindOf(word: string): Kind | undefined {
 // ---------------------------------------------------------------------------
 // Source preparation
 
-// Control characters (but '\n' and '\t'), bidi controls and noncharacters
-// would break the grid or reach the terminal; the drawing never needs them.
-const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩﷐-﷯￾￿]/g
 const ODD_SPACE = /[  -   ]/g
 
 // Inline HTML and markdown emphasis: the library's SVG path styles them, its

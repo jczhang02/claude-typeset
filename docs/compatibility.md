@@ -66,8 +66,9 @@ without TeX Live they show as text, so define the form you use in
 ## TeX fallback
 
 When RaTeX refuses a formula (a parse or layout error), the option
-`texFallback` is on (the default) and `latex` and `dvipng` are on `PATH`,
-TeX Live typesets it instead. Otherwise RaTeX's error stands. When TeX
+`texFallback` is on (the default), `latex` and `dvipng` are on `PATH` and,
+on Linux, the kernel has Landlock (see [Isolation](#isolation)), TeX Live
+typesets it instead. Otherwise RaTeX's error stands. When TeX
 refuses it too, the error names both (`ParseError: ...; TeX: ! ...`).
 
 - **Preamble**, as the previous backend's: `\documentclass[10pt]{article}`
@@ -129,7 +130,11 @@ dvips and Ghostscript (`-dSAFER`, `pngalpha`) rather than dvipng, which
 misplaces TikZ's text. The depth comes from the box TeX measured, so the
 diagram's baseline sits on the text baseline as a formula's does. It needs
 `texFallback` on, `latex`, `dvips`, `gs` and the `tikz-cd` package; without
-them it fails and says which is missing.
+them it fails and says which is missing. When its test formula through
+TeX draws, `--check` (and so `/typeset status`) draws a test diagram as
+well if all of these are there, and lists why it failed among the
+problems: a dvips or `gs` that stops says why (the last line it
+printed), not just its exit status.
 
 ## tikz blocks
 
@@ -167,15 +172,65 @@ latex, dvipng, dvips, gs and kpsewhich run:
   killed when the renderer is (the limits below are kept by the
   renderer), and a folder a killed renderer left is deleted by the first
   TeX run an hour later;
-- has `openin_any=p` and `openout_any=p`: TeX may not read or write files
-  by absolute path, in a parent folder or starting with a dot, so
-  `\openin` or `\input` of `/etc/hostname` finds nothing and `\openout`
-  outside the folder is refused; `TEXINPUTS` and the like are unset;
+- on Linux (not kpsewhich) may read only its own folder, the TeX trees
+  kpathsea searches (`$TEXMF`, `$VARTEXFONTS`), each `texmf.cnf` file
+  (not the folders that hold them, which include `/` and `/usr/bin`), the
+  file of each package the preamble loads, where a link leads (a package
+  linked into `TEXMFHOME` from a dotfiles folder), and for one of the
+  user's `packages` the folder it is found in, where that really is (a
+  package folder linked in whole, as GNU stow does, or one in a
+  `TEXMFHOME` at the home folder), and the links in that folder to files
+  beside the package's own file (its files linked one by one), so a
+  package that inputs a file of its own loads (not the folder a link to
+  the package leads to, nor a link beside it that leads elsewhere), the
+  folder of the program and the `lib` and `lib64` folders beside it (a
+  TeX Live outside `/usr`), and the system's programs, libraries and
+  fonts (`/usr`, `/lib*`, a few files of `/etc`), and may write only in
+  its own folder, where it makes no symbolic link, named pipe, socket or
+  device. A program in the home
+  or temporary folder whose folder has no `kpsewhich` (a wrapper in
+  `~/bin` or `~/.local/bin`) is given alone, not the files beside it; a
+  compiled one (not a script) is given the `lib` and `lib64` folders
+  beside its folder as well, where ld.so loads its libraries from (`gs`
+  in a conda environment in the home folder), so `~/lib` or
+  `~/.local/lib` opens to a run when such a program is in `~/bin` or
+  `~/.local/bin`. One that needs libraries from elsewhere there does not
+  start, and says so. A folder there with `kpsewhich` in it is taken for
+  TeX Live's and given whole, with those `lib` folders, even when both
+  are wrappers (TeX Live in a container, started from `~/bin`).
+  Before Linux 6.2 the
+  kernel does not keep `truncate(2)` of a path, which no tool a formula
+  reaches makes; from 6.7 a run opens no TCP connection, and from 6.12 it
+  connects to no abstract Unix socket and signals no process outside it. The kernel keeps this
+  (Landlock, Linux 5.13 or later); without Landlock the TeX fallback is
+  off and `/typeset status` says why. A path
+  that holds the home or temporary folder is never allowed, so an odd
+  `TEXMFHOME` cannot open them. So `\openin`, `\input`, `\pdfmdfivesum
+  file` and `\pdffiledump` of `/etc/hostname`, `../x` or
+  `/proc/self/environ` read nothing, nor does a link in its folder that
+  leads out. Nor does `/proc/self/fd/N` of a pipe the renderer was given
+  open (Landlock does not keep pipes): a run gets only stdin, stdout and
+  stderr. Two things stay visible: any folder may be listed, as
+  kpathsea finds the path of its folder by listing each folder above it,
+  and any file's size and time (`\pdffilesize`, `\pdffilemoddate`,
+  `\IfFileExists`), as Landlock limits opening a file, not asking after
+  it. kpsewhich, which finds the trees, runs without these limits: it is
+  given only the renderer's file names and the user's package names;
+- has `openout_any=p`: TeX may not write files by absolute path, in a
+  parent folder or starting with a dot, so `\openout` outside the folder
+  is refused; `TEXINPUTS` and the like are unset, and temporary files go
+  to the run's folder (`TMPDIR`), as do the bitmaps dvipng and dvips have
+  mktexpk make of a font with only a Metafont source (bbm, concrete) at a
+  size none was made at before (`MT_DESTROOT`): made again by each run
+  that needs one, never written to the system's font cache. A font no
+  bitmap can be made of is an error, not a blank or another font. `openin_any=p` is set too, and kept TeX
+  from reading such files up to TeX Live 2025, but TeX Live 2026 made it a
+  no-op. On macOS nothing else limits what a run reads yet;
 - runs latex with `-no-shell-escape -interaction=nonstopmode
   -halt-on-error`, dvips with `-R2` (no shell, no absolute paths) and
   Ghostscript with `-dSAFER`; dvipng loads the image of a `PSfile`
-  special itself, from any path, so a formula whose page has one is
-  refused before dvipng runs;
+  special itself, from any path it may read, so a formula whose page has
+  one is refused before dvipng runs;
 - is killed, with anything it started, after a wall-clock limit (6 s for
   a formula's latex, 20 s for a TikZ picture's, 10 s for the other tools),
   and has a CPU time limit just above it;
@@ -185,8 +240,13 @@ latex, dvipng, dvips, gs and kpsewhich run:
 - hands back at most 4 MiB of log, and a picture of at most 32 million
   pixels, checked from the PNG header before it is decoded.
 
-The tests check that a formula reading `/etc/hostname` draws nothing of
-it and that `\def\a{\a}\a` is stopped by the time limit.
+The tests check that a formula reading `/etc/hostname` (by `\openin`,
+`\input`, `\pdfmdfivesum file` or `\pdffiledump`, by absolute or `../`
+path) or `/proc/self/environ` draws nothing of it; that on Linux a run
+reads no file outside its folder, the paths it is given and the system,
+not even through a link, is never given the home or temporary folder,
+and writes nothing outside its folder; and that `\def\a{\a}\a` is
+stopped by the time limit.
 
 ## The user's macros
 
