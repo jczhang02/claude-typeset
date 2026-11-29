@@ -1,12 +1,13 @@
 //! The request the hooks send on stdin and the answer printed on stdout.
 //!
 //! Request:
-//!     {"items": [{"latex": str, "display": bool, "kind": "tikz" | "diagram"?}, ...],
+//!     {"items": [{"latex": str, "display": bool, "kind": "tikz" | "diagram"?,
+//!                 "engine": "tex"?, "ratexError": str?}, ...],
 //!      "options": {"fg": "auto" | "#rrggbb", "cell": "auto" | "WxH",
 //!                  "baseline": 0.773, "ptPx": 3.4, "minShrink": 0.8,
 //!                  "thicken": 1.8, "maxColumns": 255, "cjkFont": str,
 //!                  "packages": [str, ...], "macros": str,
-//!                  "texFallback": true}}
+//!                  "texFallback": true, "deferTex": false}}
 //!
 //! An item with "kind": "tikz" is the body of a ```tikz block (a whole
 //! tikzpicture or its inside), drawn as a picture of at most 80 rows;
@@ -15,10 +16,22 @@
 //! most maxColumns columns and 80 rows (see diagram.rs); without "kind" it
 //! is a formula, as before.
 //!
+//! With "deferTex", a formula that needs TeX (RaTeX refused it and the
+//! fallback is on, or a tikz-cd diagram) is not typeset in this call: its
+//! result is {"deferred": true}, with "ratexError" saying why RaTeX refused
+//! it. The hooks send it again in a call of its own with "engine": "tex"
+//! and that "ratexError", and it goes straight to TeX, RaTeX not tried; the
+//! RaTeX formulas of the first call never wait for TeX. A formula whose
+//! TeX picture is on disk already is answered at once rather than deferred.
+//! A ```tikz block is never deferred: the hooks send it alone anyway.
+//! Without "deferTex" (the hooks before it, or a renderer older than it
+//! ignoring it) every result comes in the one call, as before.
+//!
 //! Answer (results in item order; the exit status is 0 even when items fail):
 //!     {"cell": {"width", "height"}, "fg": "#rrggbb",
 //!      "results": [{"png", "columns", "rows", "textRow", "engine"}
-//!                  | {"lines", "columns"} | {"error"}, ...]}
+//!                  | {"lines", "columns"} | {"error"}
+//!                  | {"deferred": true, "ratexError"?}, ...]}
 //!
 //! "engine" says who typeset a picture: "ratex", or "tex" for the TeX fallback.
 //! "lines" is a diagram's drawing, one string per terminal row, "columns"
@@ -33,6 +46,7 @@ pub const MAX_LATEX: usize = 4000;
 pub const MAX_TIKZ: usize = 16000; // characters of a ```tikz block (a pgfplots table is long)
 const MAX_USER_PACKAGES: usize = 64;
 const MAX_MACROS: usize = 64 * 1024;
+const MAX_RATEX_ERROR: usize = 1000; // characters of a "ratexError" sent back
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -48,6 +62,7 @@ pub struct Options {
     pub bad_packages: Vec<String>,
     pub macros: String,
     pub tex_fallback: bool,
+    pub defer_tex: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +77,10 @@ pub struct Item {
     pub latex: String,
     pub display: bool,
     pub kind: Kind,
+    /// Sent back after a deferral ("engine": "tex"): TeX typesets it.
+    pub to_tex: bool,
+    /// Why RaTeX refused it, as the deferral said.
+    pub ratex_error: String,
 }
 
 fn number(raw: &Value, name: &str, default: f64, low: f64, high: f64) -> f64 {
@@ -117,6 +136,7 @@ pub fn parse_options(raw: &Value) -> Options {
         bad_packages,
         macros,
         tex_fallback: raw.get("texFallback").and_then(Value::as_bool).unwrap_or(true),
+        defer_tex: raw.get("deferTex").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -134,6 +154,14 @@ pub fn parse_items(raw: &Value) -> Vec<Item> {
                 Some("diagram") => Kind::Diagram,
                 _ => Kind::Formula,
             },
+            to_tex: item.get("engine").and_then(Value::as_str) == Some("tex"),
+            ratex_error: item
+                .get("ratexError")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(MAX_RATEX_ERROR)
+                .collect(),
         })
         .collect()
 }
@@ -163,6 +191,12 @@ pub enum ItemResult {
     Failure {
         error: String,
     },
+    /// Left for a call of its own (see "deferTex").
+    Deferred {
+        deferred: bool,
+        #[serde(rename = "ratexError", default, skip_serializing_if = "String::is_empty")]
+        ratex_error: String,
+    },
 }
 
 /// `text` without control characters (but tab and newline), bidi controls
@@ -184,6 +218,13 @@ impl ItemResult {
     pub fn failure(error: impl Into<String>) -> Self {
         ItemResult::Failure {
             error: printable(&error.into()),
+        }
+    }
+
+    pub fn deferred(ratex_error: impl Into<String>) -> Self {
+        ItemResult::Deferred {
+            deferred: true,
+            ratex_error: ratex_error.into(),
         }
     }
 

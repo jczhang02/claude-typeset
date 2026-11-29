@@ -248,7 +248,7 @@ Measured from process start to exit, as Claude Code runs `typeset-render` (one r
 
 - RaTeX parses and lays out a formula in well under a millisecond; the fonts are built into the program. The CJK font is looked up only for a batch with CJK text, and the choice is kept in `~/.cache/typeset/cjk-font`.
 - A formula goes to TeX only when RaTeX refuses it, and a TeX picture is kept on disk in `~/.cache/typeset/tex` (2000 pictures or 200 MB at most), so each one costs a TeX run once, whatever the window or font size. That run loads the preamble from a format file made once and kept in `~/.cache/typeset/fmt` (the 8 used last), which halves it. Several TeX runs in one call go four at a time.
-- Formulas asked for within 30 ms share one call of up to 16. Formulas found while a reply streams gather for up to 400 ms, also while a call is running, so a long reply costs a few calls.
+- Formulas asked for within 30 ms share one call of up to 16. Formulas found while a reply streams gather for up to 400 ms, also while a call is running, so a long reply costs a few calls. A formula that needs TeX is sent again in a call of its own, beside the formula calls, so the RaTeX formulas of its batch land at once, not after its TeX run; a ` ```tikz ` block also has a call of its own.
 - Each reply is parsed once, and a reply whose pictures are ready returns its last drawing. When pictures arrive, only the replies that waited for them are drawn again. Pictures stay in memory for the session.
 
 </details>
