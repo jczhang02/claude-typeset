@@ -19,10 +19,10 @@ const HEALTHY = {
   problems: [],
 }
 
-type Item = { latex: string; display: boolean; kind?: 'tikz' | 'diagram' }
+type Item = { latex: string; display: boolean; kind?: 'tikz' | 'diagram'; engine?: 'tex'; ratexError?: string }
 type Request = {
   items: Item[]
-  options: { fg: string; cell: string; thicken?: number; maxColumns?: number; packages?: string[]; macros?: string; cjkFont?: string; texFallback?: boolean }
+  options: { fg: string; cell: string; thicken?: number; maxColumns?: number; packages?: string[]; macros?: string; cjkFont?: string; texFallback?: boolean; deferTex?: boolean }
 }
 // `holdChecks`, while set, keeps every health check from answering until it settles.
 type Backend = {
@@ -1170,6 +1170,252 @@ describe('mermaid trees', () => {
     const map = await $.ui.mount({ ...reply(MINDMAP, true, 'msg-2'), surface: 'terminal' })
     expect(await map.find({ type: 'Text', text: /mermaid mindmap shown as source: typeset-render not found/ })).toBeDefined()
     await map.unmount()
+  })
+})
+
+describe('TeX deferral', () => {
+  const MIXED = 'Fast $a_1$ and slow $\\SI{3}{\\metre}$.'
+  const WHY = 'unknown control sequence \\SI'
+  const needsTex = (item: Item) => item.latex.includes('\\SI')
+
+  // A renderer that defers the \SI formula to TeX, and holds each TeX call
+  // until the test lets it land.
+  function deferring(on: On) {
+    const held: (() => void)[] = []
+    const backend = host(on, HEALTHY, request => {
+      if (request.items.some(item => item.engine === 'tex')) return new Promise<undefined>(resolve => held.push(() => resolve(undefined)))
+      if (!request.items.some(needsTex)) return undefined
+      const results = request.items.map(item => (needsTex(item) ? { deferred: true, ratexError: WHY } : { png: PNG, columns: 4, rows: 1, textRow: 0, engine: 'ratex' }))
+
+      return ran(JSON.stringify({ cell: { width: 19, height: 42 }, fg: '#4c4f69', results }))
+    })
+
+    return { backend, held }
+  }
+
+  test('the RaTeX formula lands after the first call, the deferred one after its TeX call', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = redraws(on)
+    const { backend, held } = deferring(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply(MIXED), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.requests[0]?.options).toMatchObject({ deferTex: true })
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    expect(seen.sites).toEqual(['msg-1'])
+    // Sent again alone, straight to TeX, with why RaTeX refused it.
+    expect(backend.batches[1]).toEqual([{ latex: '\\SI{3}{\\metre}', display: false, engine: 'tex', ratexError: WHY }])
+    expect(held).toHaveLength(1)
+
+    // A reply drawn while TeX runs does not wait for it.
+    const later = await $.ui.mount({ ...reply('Then $b_1$.', true, 'msg-2'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(await later.findAll({ type: 'Image' })).toHaveLength(1)
+    expect(seen.sites).toEqual(['msg-1', 'msg-2'])
+
+    held.shift()?.()
+    await clock.advance(100)
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(2)
+    expect(seen.sites).toEqual(['msg-1', 'msg-2', 'msg-1'])
+    expect(seen.invalidates).toBe(0)
+    // Everything ready: drawing again asks for nothing.
+    await clock.advance(1000)
+    expect(backend.batches).toHaveLength(3)
+    await ui.unmount()
+    await later.unmount()
+  })
+
+  test('a reply that waits for TeX alone is drawn again once, when TeX lands', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = redraws(on)
+    const { backend, held } = deferring(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply('Only $\\SI{4}{\\metre}$.'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.batches).toHaveLength(2)
+    expect(seen.sites).toEqual([])
+    held.shift()?.()
+    await clock.advance(100)
+    expect(seen.sites).toEqual(['msg-1'])
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    await ui.unmount()
+  })
+
+  test('a renderer that does not defer answers both in the one call, as before', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = redraws(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply(MIXED), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.batches).toEqual([
+      [
+        { latex: 'a_1', display: false },
+        { latex: '\\SI{3}{\\metre}', display: false },
+      ],
+    ])
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(2)
+    expect(seen.sites).toEqual(['msg-1'])
+    await clock.advance(1000)
+    expect(backend.batches).toHaveLength(1)
+    await ui.unmount()
+  })
+
+  test('a deferred formula TeX refuses is logged once with both reasons; one that timed out is asked for again', async ($, on) => {
+    const clock = mock.clock(on)
+    let texCalls = 0
+    const backend = host(on, HEALTHY, request => {
+      const results = request.items.map(item =>
+        item.engine === 'tex'
+          ? item.latex.includes('\\bad')
+            ? { error: `${item.ratexError}; TeX: ! Undefined control sequence.` }
+            : ++texCalls === 1
+              ? { error: 'timeout: the TeX time of this batch is used up' }
+              : { png: PNG, columns: 4, rows: 1, textRow: 0, engine: 'tex' }
+          : { deferred: true, ratexError: WHY },
+      )
+
+      return ran(JSON.stringify({ cell: { width: 19, height: 42 }, fg: '#4c4f69', results }))
+    })
+    const ui = panes(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const view = await $.ui.mount({ ...reply('Bad $\\bad{1}$.'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(await view.findAll({ type: 'Image' })).toHaveLength(0)
+    await view.unmount()
+    const slow = await $.ui.mount({ ...reply('Slow $\\slow{2}$.', true, 'msg-2'), surface: 'terminal' })
+    await clock.advance(100)
+    await clock.advance(100)
+    expect(await slow.findAll({ type: 'Image' })).toHaveLength(1)
+    await slow.unmount()
+    // Each formula once to RaTeX and once to TeX; the timed-out one again.
+    expect(backend.batches.map(batch => batch.map(item => item.engine ?? 'ratex'))).toEqual([['ratex'], ['tex'], ['ratex'], ['tex'], ['ratex'], ['tex']])
+    const report = (await statusBand($, ui)).join('\n')
+    expect(report).toContain(`${WHY}; TeX: ! Undefined control sequence.`)
+    expect(report).not.toContain('timeout:')
+  })
+  test('a formula deferred by the call that found the colour and cell size is filed under the key they make', async ($, on) => {
+    const clock = mock.clock(on)
+    const seen = redraws(on)
+    const { backend, held } = deferring(on)
+    // No check answers: the first call's answer is what fills in 'auto'.
+    let answerChecks = () => {}
+    backend.holdChecks = new Promise<void>(resolve => {
+      answerChecks = resolve
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply(MIXED), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.requests[0]?.options).toMatchObject({ fg: 'auto', cell: 'auto' })
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    // The redraw for a_1 asks for the \SI formula under the new key and
+    // finds it queued for TeX: it is not sent to RaTeX again.
+    expect(backend.batches.map(batch => batch.map(item => item.engine ?? 'ratex'))).toEqual([['ratex', 'ratex'], ['tex']])
+    expect(backend.requests[1]?.options).toMatchObject({ fg: '#4c4f69', cell: '19x42' })
+    held.shift()?.()
+    await clock.advance(100)
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(2)
+    expect(seen.sites).toEqual(['msg-1', 'msg-1'])
+    await clock.advance(1000)
+    expect(backend.batches).toHaveLength(2)
+    answerChecks()
+    await ui.unmount()
+  })
+
+  // Draws two replies that need TeX alone: the first one's TeX call is held
+  // running, and the second's formula waits behind it as a draw's does.
+  async function texWaiting($: Engine, clock: ReturnType<typeof mock.clock>, backend: Backend, held: (() => void)[]) {
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const first = await $.ui.mount({ ...reply('Only $\\SI{1}{\\metre}$.'), surface: 'terminal' })
+    await clock.advance(100)
+    const second = await $.ui.mount({ ...reply('Then $\\SI{2}{\\metre}$.', true, 'msg-2'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.batches.map(batch => batch.map(item => item.engine ?? 'ratex'))).toEqual([['ratex'], ['tex'], ['ratex']])
+    expect(held).toHaveLength(1)
+
+    return [first, second] as const
+  }
+
+  // The RaTeX calls made after the first `skip`.
+  const ratexCalls = (backend: Backend, skip: number) => backend.batches.slice(skip).filter(batch => batch.every(item => item.engine !== 'tex'))
+
+  test('a formula waiting behind a TeX call does not keep streamed formulas from gathering', async ($, on) => {
+    const clock = mock.clock(on)
+    const { backend, held } = deferring(on)
+    const chunks = Array.from({ length: 40 }, (_, k) => ({ kind: 'text' as const, index: 0, text: `step ${k}: $x_{${k}}$ ` }))
+    on('turn.step', async function* () {
+      for (const chunk of chunks) {
+        yield chunk
+        await clock.advance(25)
+      }
+
+      return { turnId: 'turn-1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    })
+    const [first, second] = await texWaiting($, clock, backend, held)
+    for await (const _ of $.turn.step(STEP)) {
+      // passed on
+    }
+    await clock.advance(0)
+    expect(ratexCalls(backend, 3).flat()).toHaveLength(40)
+    // As without TeX waiting: a call per PREFETCH_MS at most, plus the block's end.
+    expect(ratexCalls(backend, 3).length).toBeLessThanOrEqual(5)
+    held.shift()?.()
+    await clock.advance(100)
+    held.shift()?.()
+    await clock.advance(100)
+    expect(await first.findAll({ type: 'Image' })).toHaveLength(1)
+    expect(await second.findAll({ type: 'Image' })).toHaveLength(1)
+    await first.unmount()
+    await second.unmount()
+  })
+
+  test('a block that ends with only TeX formulas waiting leaves the next prefetches to gather', async ($, on) => {
+    const clock = mock.clock(on)
+    const { backend, held } = deferring(on)
+    let open = () => {}
+    const gate = new Promise<void>(resolve => {
+      open = resolve
+    })
+    let steps = 0
+    on('turn.step', async function* () {
+      steps += 1
+      if (steps === 1) {
+        yield { kind: 'text' as const, index: 0, text: 'No formulas here.' }
+      } else {
+        yield { kind: 'text' as const, index: 0, text: 'Now $y_1$ and ' }
+        await gate
+        yield { kind: 'text' as const, index: 0, text: 'more.' }
+      }
+
+      return { turnId: 'turn-1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    })
+    const [first, second] = await texWaiting($, clock, backend, held)
+    // Its end flushes, with nothing queued but the TeX formula.
+    for await (const _ of $.turn.step(STEP)) {
+      // passed on
+    }
+    await clock.advance(0)
+    const stream = $.turn.step(STEP)
+    await stream.next()
+    // y_1 waits a while for more formulas to share its call.
+    await clock.advance(150)
+    expect(ratexCalls(backend, 3)).toHaveLength(0)
+    await clock.advance(400)
+    expect(ratexCalls(backend, 3)).toEqual([[{ latex: 'y_1', display: false }]])
+    open()
+    while (!(await stream.next()).done) {}
+    held.shift()?.()
+    await clock.advance(100)
+    held.shift()?.()
+    await clock.advance(100)
+    await first.unmount()
+    await second.unmount()
   })
 })
 

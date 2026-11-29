@@ -27,7 +27,13 @@ type Ref = MathRef | DiagramRef
 //
 // A ```tikz block goes the same way, as a ref of kind 'tikz': asked for at
 // the width it is drawn in (a TeX run takes far longer than a formula), and
-// sent in a call of its own, so formulas never wait for it. A mermaid tree
+// sent in a call of its own, so formulas never wait for it. So does a
+// formula that needs TeX: the renderer answers it as deferred (the option
+// deferTex, see renderer/src/protocol.rs), so the RaTeX formulas of its
+// batch land at once; it stays pending, its sites still waiting, and goes
+// again in a TeX call of its own. TeX calls run beside the formula calls,
+// one at a time. A renderer that knows no deferTex answers every formula
+// in the one call, as before. A mermaid tree
 // (a mindmap, or a flowchart that may be a tree) is a ref of kind
 // 'diagram': asked for as a formula is (whole first, then at the width it
 // is drawn in when wider), answered as lines of text, and kept apart from
@@ -83,7 +89,8 @@ type Failure = { error: string; isBackend?: boolean }
 type Result = Picture | Drawing | Failure
 type State = Result | 'pending'
 // eager: a draw waits for it (sent after COALESCE_MS), else a prefetch.
-type Job = { key: string; ref: Ref; maxColumns: number; eager: boolean }
+// tex: the renderer deferred it to TeX, saying why RaTeX refused it.
+type Job = { key: string; ref: Ref; maxColumns: number; eager: boolean; tex?: { ratexError: string } }
 type Answer = { cell?: { width: number; height: number }; fg?: string; results?: unknown[] }
 // What one backend call came to: its answer, a failure (`transient`: worth
 // asking again; `down`: the renderer cannot run at all), or 'split' when the answer
@@ -149,6 +156,7 @@ let wake: (() => void) | undefined
 let hurry: ((ms: number) => void) | undefined
 let isUrgent = false // flush() came while the worker was not gathering: its next gathering ends at once
 let worker = 0 // the running worker's number; an older one stops
+let isTexBusy = false // a TeX call (a tikz block, or formulas deferred to TeX) is running
 let cacheBytes = 0
 
 const cache = new Map<string, Result>()
@@ -376,7 +384,7 @@ function enqueue(ref: Ref, maxColumns: number, eager = true): boolean {
   if (queued) {
     if (eager && !queued.eager) {
       queued.eager = true
-      hurry?.(COALESCE_MS)
+      if (isSendable(queued)) hurry?.(COALESCE_MS)
     }
 
     return true
@@ -473,7 +481,7 @@ export function prefetch(ref: Ref, width: number) {
  * and its draw comes next.
  */
 export function flush() {
-  if (queue.size === 0) return
+  if (!hasWork()) return
   if (hurry) hurry(0)
   else isUrgent = true
 }
@@ -483,11 +491,32 @@ function columnsFor(width: number): number {
   return Math.max(1, Math.min(MAX_COLUMNS, Math.floor(width)))
 }
 
-function takeBatch(): Job[] {
-  isUrgent = false // what was queued when flush() came goes now
+/** Does `job` go in a TeX call: a tikz block, or a formula the renderer deferred to TeX? */
+function isTex(job: Job): boolean {
+  return job.ref.kind === 'tikz' || job.tex !== undefined
+}
+
+/** The queued jobs of one kind of call: TeX calls (`tex`) or the others. */
+function queued(tex: boolean): Job[] {
+  return [...queue.values()].filter(job => isTex(job) === tex)
+}
+
+/** May the worker send `job` now? A TeX job waits while a TeX call runs. */
+function isSendable(job: Job): boolean {
+  return !isTex(job) || !isTexBusy
+}
+
+/** Is there a job the worker may send now? */
+function hasWork(): boolean {
+  return [...queue.values()].some(isSendable)
+}
+
+/** The jobs of the next call of one kind (`tex`): a tikz block alone, else up to BATCH_ITEMS of one width. */
+function takeBatch(tex: boolean): Job[] {
+  if (!tex) isUrgent = false // what was queued when flush() came goes now
   const batch: Job[] = []
-  // What a draw waits for first, then prefetches; a tikz block alone.
-  const jobs = [...queue.values()].sort((a, b) => Number(b.eager) - Number(a.eager))
+  // What a draw waits for first, then prefetches.
+  const jobs = queued(tex).sort((a, b) => Number(b.eager) - Number(a.eager))
   const isTikz = (job: Job) => job.ref.kind === 'tikz'
   for (const job of jobs) {
     const first = batch[0]
@@ -539,10 +568,19 @@ function setupOptions(): { packages: string[]; macros: string; cjkFont: string; 
   return { packages: settings.packages, macros: settings.macros, cjkFont: settings.cjkFont, texFallback: settings.texFallback }
 }
 
+/** What the renderer is sent for `job`: a deferred formula goes to TeX, with why RaTeX refused it. */
+function itemOf(job: Job) {
+  const { ref } = job
+  if (ref.kind !== undefined) return { latex: ref.latex, display: true, kind: ref.kind }
+  if (job.tex !== undefined) return { latex: ref.latex, display: ref.display, engine: 'tex', ratexError: job.tex.ratexError }
+
+  return { latex: ref.latex, display: ref.display }
+}
+
 /** One backend call for `batch`. */
 async function callRender($: EngineInterface, batch: Job[]): Promise<Outcome> {
   const request = {
-    items: batch.map(job => (job.ref.kind === undefined ? { latex: job.ref.latex, display: job.ref.display } : { latex: job.ref.latex, display: true, kind: job.ref.kind })),
+    items: batch.map(itemOf),
     options: {
       // The resolved values when known, so each call draws for the key it is
       // filed under and the backend skips its own lookup.
@@ -554,6 +592,7 @@ async function callRender($: EngineInterface, batch: Job[]): Promise<Outcome> {
       thicken: settings.thicken,
       maxColumns: batch[0]?.maxColumns ?? MAX_COLUMNS,
       ...setupOptions(),
+      deferTex: true, // a renderer older than this option answers every formula in this call
     },
   }
   // Found down since this batch was queued: only a check looks for the program again.
@@ -589,21 +628,25 @@ async function callRender($: EngineInterface, batch: Job[]): Promise<Outcome> {
   return { failure: reason, transient: true, down: false }
 }
 
-/** Runs the backend for `batch` and keeps what it answered; halves a batch whose answer was too big. */
-async function runBatch($: EngineInterface, batch: Job[]): Promise<void> {
+/**
+ * Runs the backend for `batch` and keeps what it answered; halves a batch
+ * whose answer was too big. Returns the formulas the renderer deferred to
+ * TeX, each as the TeX job it becomes (nothing kept for them yet).
+ */
+async function runBatch($: EngineInterface, batch: Job[]): Promise<Job[]> {
   const outcome = await callRender($, batch)
   batches += 1
   if (outcome === 'split') {
     if (batch.length > 1) {
       const half = Math.ceil(batch.length / 2)
-      await runBatch($, batch.slice(0, half))
-      await runBatch($, batch.slice(half))
-    } else {
-      const job = batch[0] as Job
-      settle(job, { error: 'picture too large to pass back' }, job.key, false)
-    }
+      const first = await runBatch($, batch.slice(0, half))
 
-    return
+      return [...first, ...(await runBatch($, batch.slice(half)))]
+    }
+    const job = batch[0] as Job
+    settle(job, { error: 'picture too large to pass back' }, job.key, false)
+
+    return []
   }
   if ('failure' in outcome) {
     // Nothing kept when the renderer cannot run: once a check finds it again
@@ -611,15 +654,24 @@ async function runBatch($: EngineInterface, batch: Job[]): Promise<void> {
     if (outcome.down) reportDown(outcome.failure)
     else for (const job of batch) settle(job, { error: outcome.failure }, job.key, outcome.transient)
 
-    return
+    return []
   }
 
   // Kept under the colour and cell size the pictures were drawn for; when
   // those changed, every lookup now misses and asks again.
   const { answer } = outcome
   adopt(answer)
+  const deferred: Job[] = []
   batch.forEach((job, i) => {
     const raw = answer.results?.[i]
+    const marker = raw as { deferred?: unknown; ratexError?: unknown } | undefined
+    // Deferred once only: a TeX job answered so has no picture.
+    if (job.ref.kind === undefined && !isTex(job) && marker?.deferred === true) {
+      const ratexError = typeof marker.ratexError === 'string' ? marker.ratexError.slice(0, 1000) : ''
+      deferred.push({ ...job, tex: { ratexError } })
+
+      return
+    }
     const isDiagram = job.ref.kind === 'diagram'
     const result: Result =
       !isDiagram && isPicture(raw)
@@ -630,6 +682,47 @@ async function runBatch($: EngineInterface, batch: Job[]): Promise<void> {
     // A diagram's error is about its source (which may name a node "Timeout"), never a passing one.
     settle(job, result, keyOf(job.ref, job.maxColumns), !isDiagram && 'error' in result && isTransient(result.error))
   })
+
+  return deferred
+}
+
+/**
+ * Runs `batch` as runBatch does and frees its keys; what the renderer
+ * deferred is queued again, still pending, for a TeX call of its own (see
+ * requeue). Then draws again the sites that waited for the rest.
+ */
+async function send($: EngineInterface, batch: Job[], me: number) {
+  let deferred: Job[] = []
+  try {
+    deferred = await runBatch($, batch)
+  } catch {
+    // runBatch keeps its own failures; nothing reaches here but a bug
+  } finally {
+    for (const job of batch) inFlight.delete(job.key)
+  }
+  // In the same turn as the redraw below, which skips what is queued.
+  for (const job of deferred) requeue(job)
+  if (me === worker) await redrawWaiting($, batch)
+}
+
+/**
+ * Queues `job`, which the renderer deferred to TeX, under the key in force
+ * now. The answer that deferred it may have filled in an 'auto' colour or
+ * cell size, and so changed its key: a draw now asks under the new key,
+ * and the TeX picture is kept under it. The sites that wait for the job
+ * move with it. A TeX call already running for the new key needs no other.
+ */
+function requeue(job: Job) {
+  const key = keyOf(job.ref, job.maxColumns)
+  if (key !== job.key) {
+    const sites = waiters.get(job.key) ?? []
+    waiters.delete(job.key)
+    for (const site of sites) waitFor(key, site)
+  }
+  if (inFlight.has(key)) return
+  // It takes the place of a draw's request for the formula under the new key.
+  const queued = queue.get(key)
+  queue.set(key, { ...job, key, eager: job.eager || queued?.eager === true })
 }
 
 function waitForWork(): Promise<void> {
@@ -638,7 +731,7 @@ function waitForWork(): Promise<void> {
       wake = undefined
       resolve()
     }
-    if (queue.size > 0) wake()
+    if (hasWork()) wake()
   })
 }
 
@@ -665,7 +758,9 @@ function gather($: EngineInterface): Promise<void> {
 
       return
     }
-    const eager = [...queue.values()].some(job => job.eager)
+    // Only what the worker sends now: a TeX job behind a running TeX call
+    // waits for that call, not for this gathering.
+    const eager = [...queue.values()].some(job => job.eager && isSendable(job))
     $.clock.after(eager ? COALESCE_MS : PREFETCH_MS, done)
   })
 }
@@ -673,8 +768,9 @@ function gather($: EngineInterface): Promise<void> {
 /**
  * The session's render loop: waits for queued formulas, lets requests that
  * arrive close together gather, sends them, and asks for one redraw per round.
- * Started from `session.start`, whose `$` outlives the hook; a newer worker
- * (a reload's) ends the older one.
+ * TeX jobs go in calls it starts without waiting for them (see startTex),
+ * so a formula call never waits behind TeX. Started from `session.start`,
+ * whose `$` outlives the hook; a newer worker (a reload's) ends the older one.
  */
 export async function runWorker($: EngineInterface) {
   worker += 1
@@ -684,22 +780,43 @@ export async function runWorker($: EngineInterface) {
     await waitForWork()
     if (me !== worker) return
     await gather($)
-    while (queue.size > 0 && me === worker) {
-      const batch = takeBatch()
-      const isLeftOver = queue.size > 0 // already gathered: goes after this call without a wait
-      try {
-        await runBatch($, batch)
-      } catch {
-        // runBatch keeps its own failures; nothing reaches here but a bug
-      } finally {
-        for (const job of batch) inFlight.delete(job.key)
-      }
-      if (me === worker) await redrawWaiting($, batch)
+    while (me === worker) {
+      startTex($, me)
+      const batch = takeBatch(false)
+      if (batch.length === 0) break
+      const isLeftOver = queued(false).length > 0 // already gathered: goes after this call without a wait
+      await send($, batch, me)
       // What came during the call gathers as the first requests did (a
-      // stream's prefetches would otherwise go one or two to a call).
-      if (!isLeftOver && queue.size > 0 && queue.size < BATCH_ITEMS && me === worker) await gather($)
+      // stream's prefetches would otherwise go one or two to a call); what
+      // the call deferred to TeX goes at once.
+      const next = queued(false).length
+      if (!isLeftOver && next > 0 && next < BATCH_ITEMS && me === worker) {
+        startTex($, me)
+        await gather($)
+      }
     }
   }
+}
+
+/**
+ * Starts a TeX call for the queued TeX jobs, unless one is running, and
+ * returns at once. When it lands, the sites that waited for its jobs are
+ * drawn again and the next TeX call starts.
+ */
+function startTex($: EngineInterface, me: number) {
+  if (isTexBusy) return
+  const batch = takeBatch(true)
+  if (batch.length === 0) return
+  isTexBusy = true
+  void send($, batch, me)
+    .finally(() => {
+      isTexBusy = false
+      if (me === worker) startTex($, me)
+      else wake?.() // a newer worker sends what is left
+    })
+    .catch(() => {
+      // send keeps its failures; nothing reaches here but a bug in a redraw
+    })
 }
 
 /**
@@ -710,6 +827,7 @@ export async function runWorker($: EngineInterface) {
 async function redrawWaiting($: EngineInterface, batch: Job[]) {
   const sites = new Set<string>()
   for (const job of batch) {
+    if (queue.has(job.key)) continue // deferred to TeX: its sites wait for that call
     for (const site of waiters.get(job.key) ?? []) sites.add(site)
     waiters.delete(job.key)
   }
