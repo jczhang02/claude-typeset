@@ -38,7 +38,7 @@ GitHub and their sums in that file.
    `gh api repos/jczhang02/claude-typeset/actions/permissions/workflow --jq .can_approve_pull_request_reviews`
    must print `true`; if not, turn on "Allow GitHub Actions to create and
    approve pull requests" in Settings > Actions > General. Then push the
-   tag: `git tag v4.0.0 && git push origin v4.0.0`.
+   tag: `git tag v4.1.0 && git push origin v4.1.0`.
 3. `.github/workflows/release.yml` checks that the tag names the crate's
    version, creates the release, builds the four targets and uploads each as
    a bare executable named `typeset-render-<target>`:
@@ -55,7 +55,7 @@ GitHub and their sums in that file.
    `renderer/checksums.json` and sets the new version in
    `.claude-plugin/plugin.json`.
 4. Check the sums against the release (`sha256sum typeset-render-*` after
-   `gh release download v4.0.0`) and merge the pull request. Only then do
+   `gh release download v4.1.0`) and merge the pull request. Only then do
    installed copies update to the new version, and they find its sums.
 
 Claude Code updates an installed copy only when `plugin.json`'s version
