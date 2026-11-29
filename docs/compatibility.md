@@ -105,6 +105,26 @@ refuses it too, the error names both (`ParseError: ...; TeX: ! ...`).
 - **One run per formula.** Fallback is rare, so each formula runs alone
   (up to four side by side); a call's TeX runs together get 30 s, after
   which its formulas fail with "timeout" and are asked for again later.
+- **Format.** As Org mode's LaTeX preview does, the preamble is made once
+  into a format file (`latex -ini`, in the same isolation as any run) and
+  a formula's run loads it rather than reading the preamble again, which
+  halves the run; the picture is the same. A formula's preamble and a
+  tikz-cd diagram's are two formats; a ` ```tikz ` block reads its
+  preamble each time. A format is named by a SHA-256 of the preamble
+  (with `packages` and `macros`), the renderer version, and the path, size
+  and time of `latex`, LaTeX's own `latex.fmt` and each package file
+  found, so another TeX Live, an update of `latex.fmt` or of a package
+  file the preamble names, or a package newly installed gets a new
+  format. The files the dump read (`-recorder`), those the packages load
+  in turn among them, are listed beside it in `<name>.deps` with their
+  size and time; a renderer checks them before it first loads the format
+  and makes it again when one has changed. A file the preamble looked for
+  and did not find, or one put where it is found before the one listed,
+  is not seen until something else changes: delete the folder then.
+  Formats are kept in `$XDG_CACHE_HOME/typeset/fmt` (else
+  `~/.cache/typeset/fmt`), the 8 used last, a few MB each. The first
+  formulas of a call made while it is built read the whole preamble; a
+  format that does not load is deleted and the formula typeset without it.
 - **Cache.** TeX pictures, and errors that come from the formula itself
   (TeX's own `!` errors, too large; not a time or memory limit, which a
   busy machine may hit), are kept in `$XDG_CACHE_HOME/typeset/tex` (else
@@ -183,6 +203,8 @@ latex, dvipng, dvips, gs and kpsewhich run:
   beside the package's own file (its files linked one by one), so a
   package that inputs a file of its own loads (not the folder a link to
   the package leads to, nor a link beside it that leads elsewhere), the
+  folder of the preamble's formats (`$XDG_CACHE_HOME/typeset/fmt`, see
+  Format above; not the rest of the cache), the
   folder of the program and the `lib` and `lib64` folders beside it (a
   TeX Live outside `/usr`), and the system's programs, libraries and
   fonts (`/usr`, `/lib*`, a few files of `/etc`), and may write only in
@@ -226,6 +248,12 @@ latex, dvipng, dvips, gs and kpsewhich run:
   bitmap can be made of is an error, not a blank or another font. `openin_any=p` is set too, and kept TeX
   from reading such files up to TeX Live 2025, but TeX Live 2026 made it a
   no-op. On macOS nothing else limits what a run reads yet;
+- loads a format only by the path the renderer gives it (`-fmt`, in the
+  renderer's cache, which no run can write), with latex's settings in
+  `texmf.cnf` (`-progname=latex`: its font memory and search paths, as a
+  run without a format has), and never makes font
+  metrics or formats itself (`MKTEXTFM=0`, `MKTEXMF=0`, `MKTEXFMT=0`): a
+  missing one fails at once;
 - runs latex with `-no-shell-escape -interaction=nonstopmode
   -halt-on-error`, dvips with `-R2` (no shell, no absolute paths) and
   Ghostscript with `-dSAFER`; dvipng loads the image of a `PSfile`

@@ -21,7 +21,10 @@ formulas.
 - Disk cache only for TeX fallback results, in `~/.cache/typeset/tex`
   (`$XDG_CACHE_HOME/typeset`): pictures, and TeX's own `!` errors and "too
   large" (an error is also keyed by the installed packages, so installing the
-  missing one clears it); never time or memory limits. The downloaded program
+  missing one clears it); never time or memory limits. Beside them, in
+  `~/.cache/typeset/fmt`, the TeX preamble made into a format file, which a
+  formula's latex run loads instead of reading the preamble (see
+  `docs/compatibility.md`). The downloaded program
   lives in `~/.cache/typeset/bin/<version>/`. No `TYPESET_*` variables were
   needed: the old `INLINE_MATH_*` ones served the daemon. The program reads
   only the system's (`XDG_CACHE_HOME`, `HOME`, `PATH`, `TMUX`) and RaTeX's
@@ -50,8 +53,8 @@ formulas.
   wrapper. The allow-list is a policy, not the safety boundary.
 - Safety by isolation instead of command filtering (the tikz-cd option filter
   is removed): `-no-shell-escape`, `openout_any=p`, on Linux Landlock rules
-  that let a run read only TeX's trees, the system's files and its own
-  folder and write only there (`openin_any=p` limited reading up to TeX
+  that let a run read only TeX's trees, the renderer's formats, the
+  system's files and its own folder and write only there (`openin_any=p` limited reading up to TeX
   Live 2025; macOS has no read limit yet), a fresh temporary folder per
   run, its own process group, a time limit (6 s for a formula's latex, 20 s
   for a TikZ picture's, 10 s for each other tool, 30 s for all TeX runs of

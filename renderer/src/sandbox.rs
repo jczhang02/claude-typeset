@@ -5,12 +5,12 @@
 //! the folder as a whole.
 //!
 //! On Linux the kernel keeps what a run may open (Landlock): it reads its
-//! own folder, the TeX trees, the texmf.cnf files and the system's
-//! programs, libraries and fonts, and writes only in its own folder; of
-//! the descriptors the renderer holds it gets stdin, stdout and stderr
-//! alone. It may still list any folder and see any file's size and time,
-//! as Landlock limits opening a file, not asking after it. Without
-//! Landlock, TeX does not run on Linux.
+//! own folder, the TeX trees, the texmf.cnf files, the renderer's TeX
+//! formats and the system's programs, libraries and fonts, and writes
+//! only in its own folder; of the descriptors the renderer holds it gets
+//! stdin, stdout and stderr alone. It may still list any folder and see
+//! any file's size and time, as Landlock limits opening a file, not asking
+//! after it. Without Landlock, TeX does not run on Linux.
 //!
 //! openin_any=p used to keep TeX from reading by absolute path or in a
 //! parent folder, but TeX Live 2026 made it a no-op. It is still set, for
@@ -134,9 +134,10 @@ impl std::fmt::Display for Outcome {
 }
 
 /// The environment of every run in `dir`: paranoid file writing (and
-/// reading, which TeX Live 2026 ignores), no shell escape, no font metrics
-/// or sources made (a missing font must fail at once), and temporary files
-/// in its own folder, where it may read them back and their size counts.
+/// reading, which TeX Live 2026 ignores), no shell escape, no font metrics,
+/// sources or formats made (a missing font or format must fail at once,
+/// not start mktexfmt), and temporary files in its own folder, where it
+/// may read them back and their size counts.
 /// A font that has only a Metafont source (bbm, concrete) gets its bitmap
 /// made at each size dvipng or dvips needs: in the run's folder too, as
 /// the system's font cache is not the run's to write in, and Landlock
@@ -156,6 +157,7 @@ fn tex_env(command: &mut Command, dir: &Path) {
         ("half_error_line", "238"),
         ("MKTEXTFM", "0"),
         ("MKTEXMF", "0"),
+        ("MKTEXFMT", "0"),
     ]);
 }
 

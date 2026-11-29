@@ -6,15 +6,18 @@
 //! misplaces TikZ's text.
 //!
 //! Each formula runs alone (fallback is rare), isolated by sandbox.rs, and
-//! its result is kept on disk (cache.rs). The raster follows RaTeX's scale
+//! its result is kept on disk (cache.rs). The preamble of a formula or a
+//! tikz-cd diagram is loaded from a format file, made once by latex -ini
+//! and kept on disk too, as Org mode's LaTeX preview does: it saves two
+//! thirds of a latex run. The raster follows RaTeX's scale
 //! (dpi = ptPx * 72.27 * SUPERSAMPLE), so fit.rs places a TeX formula with
 //! the same arithmetic, its baseline on the text baseline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -49,6 +52,10 @@ const REVISION: u32 = 7;
 const UNISOLATED: &str = "this kernel has no Landlock (Linux 5.13 or later, turned on), \
                           which keeps a TeX run from reading files outside its folder";
 const LOG_READ: u64 = 4 * 1024 * 1024;
+/// Format files kept on disk: one per preamble (packages, macros) a user
+/// has had lately, a few MB each; the least recently used go first.
+const MAX_FORMATS: usize = 8;
+const STALE_TMP: Duration = Duration::from_secs(3600);
 /// A ```tikz block is at most this many rows tall.
 pub const TIKZ_ROWS: u32 = 80;
 
@@ -198,6 +205,10 @@ struct Installed {
     /// programs: the TeX trees and the texmf.cnf files kpathsea reads,
     /// and the files found.
     reads: Vec<PathBuf>,
+    /// The TeX a format is built with: the path, size and time of each file
+    /// found, LaTeX's own format latex.fmt among them, and of the latex
+    /// program. None without latex.fmt (then no format is made).
+    build: Option<Value>,
 }
 
 /// Which of the files the preamble may load this TeX installation has,
@@ -216,7 +227,27 @@ fn installed(user_packages: &[String]) -> &'static Installed {
             .collect();
         files.dedup();
         let users: HashSet<String> = user_packages.iter().map(|name| format!("{name}.sty")).collect();
-        kpsewhich(&files, &users)
+        // Asked for in the same call, latex.fmt costs no process.
+        files.push("latex.fmt".into());
+        let (found, reads) = kpsewhich(&files, &users);
+        let name = |path: &PathBuf| path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let names = found
+            .iter()
+            .filter_map(name)
+            .filter(|name| name != "latex.fmt")
+            .collect();
+        let build = found
+            .iter()
+            .any(|path| name(path).as_deref() == Some("latex.fmt"))
+            .then(|| {
+                let program = sandbox::which("latex").and_then(|path| path.canonicalize().ok());
+                found
+                    .iter()
+                    .chain(program.as_ref())
+                    .filter_map(|path| stamp(path))
+                    .collect()
+            });
+        Installed { names, reads, build }
     })
 }
 
@@ -224,18 +255,15 @@ fn installed(user_packages: &[String]) -> &'static Installed {
 /// expands: no path, as each of those is absolute.
 const TREES_MARK: &str = "typeset-trees";
 
-/// The names of those of `files` kpsewhich finds (it exits 1 when any one
+/// The paths of those of `files` kpsewhich finds (it exits 1 when any one
 /// is missing, so its answer is read whatever the exit status), and what a
 /// TeX run reads (see `tex_reads`), asked in the same call; for those in
 /// `users` (the user's packages), the files beside them too (see
 /// `beside`). kpsewhich itself reads anything: it is given no text from a
 /// reply.
-fn kpsewhich(files: &[String], users: &HashSet<String>) -> Installed {
+fn kpsewhich(files: &[String], users: &HashSet<String>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(dir) = Workdir::new() else {
-        return Installed {
-            names: HashSet::new(),
-            reads: Vec::new(),
-        };
+        return (Vec::new(), Vec::new());
     };
     // Printed first, on one line, joined by colons. TEXMF holds the
     // system's and the user's trees, the formats among them; VARTEXFONTS
@@ -250,12 +278,7 @@ fn kpsewhich(files: &[String], users: &HashSet<String>) -> Installed {
         .next_if(|line| line.contains(TREES_MARK))
         .map(tex_reads)
         .unwrap_or_default();
-    let found: Vec<&Path> = lines.map(Path::new).collect();
-    let names = found
-        .iter()
-        .filter_map(|file| file.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
+    let found: Vec<PathBuf> = lines.map(PathBuf::from).collect();
     // Each file found is given as well, where it really is: a package
     // linked into TEXMFHOME from elsewhere (a dotfiles folder) is read
     // there, outside every tree, as is one in a tree sandbox.rs leaves
@@ -268,7 +291,7 @@ fn kpsewhich(files: &[String], users: &HashSet<String>) -> Installed {
     reads.extend(theirs.flat_map(|file| beside(file)));
     reads.sort();
     reads.dedup();
-    Installed { names, reads }
+    (found, reads)
 }
 
 /// What a user's package `file` (where kpsewhich found it) may load
@@ -316,6 +339,13 @@ fn tex_reads(expanded: &str) -> Vec<PathBuf> {
     reads.sort();
     reads.dedup();
     reads
+}
+
+/// A file's path, size and time: they change when the file is replaced.
+fn stamp(path: &Path) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let time = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(json!([path.to_string_lossy(), meta.len(), time.as_nanos().to_string()]))
 }
 
 pub fn has_package(user_packages: &[String], name: &str) -> bool {
@@ -444,6 +474,16 @@ pub enum Job {
     },
 }
 
+/// Where a format file stands in this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// Being made: until it is, formulas load the whole preamble.
+    Building,
+    Ready,
+    /// Could not be made or loaded: this request uses the whole preamble.
+    Broken,
+}
+
 /// The TeX fallback for one request.
 pub struct Tex<'a> {
     cfg: &'a Options,
@@ -452,6 +492,20 @@ pub struct Tex<'a> {
     tools: Tools,
     deadline: Instant,
     wrote: AtomicBool,
+    /// Where format files are kept ($XDG_CACHE_HOME/typeset/fmt), or None
+    /// to load the whole preamble every time.
+    format_dir: Option<PathBuf>,
+    /// The formats this request has met, by path: each is made at most once.
+    formats: Arc<Mutex<HashMap<PathBuf, Slot>>>,
+    /// The threads making them, waited for before the request ends.
+    builders: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// Waits for the formats still being made, so none is left half-built.
+impl Drop for Tex<'_> {
+    fn drop(&mut self) {
+        self.wait_for_formats();
+    }
 }
 
 impl<'a> Tex<'a> {
@@ -463,7 +517,75 @@ impl<'a> Tex<'a> {
             tools: Tools::find(),
             deadline: Instant::now() + REQUEST_BUDGET,
             wrote: AtomicBool::new(false),
+            format_dir: cache::base().map(|base| base.join("fmt")),
+            formats: Arc::default(),
+            builders: Mutex::default(),
         }
+    }
+
+    fn wait_for_formats(&self) {
+        let builders = std::mem::take(&mut *lock(&self.builders));
+        for builder in builders {
+            let _ = builder.join();
+        }
+    }
+
+    /// The format file of a preamble `head`, named by a hash of the text,
+    /// the renderer and the TeX it is built with (see Installed::build):
+    /// a format of another preamble or another pdfTeX build is never
+    /// loaded. None when there is no TeX build to name or no cache.
+    fn format_path(&self, head: &str) -> Option<PathBuf> {
+        let dir = self.format_dir.as_ref()?;
+        // latex reads the name from its command line.
+        dir.to_str()?;
+        let build = installed(&self.cfg.packages).build.as_ref()?;
+        let key = cache::key(&json!([crate::VERSION, REVISION, head, build]));
+        Some(dir.join(format!("{key}.fmt")))
+    }
+
+    /// The format to typeset with `head` from, when it is there and every
+    /// file it was made from is as it was (checked once per process). When
+    /// it is not, a thread starts making it, within `own` (the run's own
+    /// limit, as the request waits for it), and this run loads the whole
+    /// preamble rather than wait.
+    fn format_for(&self, head: &str, own: Duration) -> Option<PathBuf> {
+        let path = self.format_path(head)?;
+        let mut slots = lock(&self.formats);
+        match slots.get(&path) {
+            Some(Slot::Ready) => return Some(path),
+            Some(Slot::Building | Slot::Broken) => return None,
+            None => {}
+        }
+        if path.is_file() && sources_unchanged(&path) {
+            touch(&path);
+            slots.insert(path.clone(), Slot::Ready);
+            return Some(path);
+        }
+        let Ok((limit, _)) = self.time_for(own) else {
+            return None;
+        };
+        slots.insert(path.clone(), Slot::Building);
+        drop(slots);
+        let (head, target, slots) = (head.to_string(), path.clone(), Arc::clone(&self.formats));
+        let reads = self.reads();
+        let builder = std::thread::Builder::new().spawn(move || {
+            let made = build_format(&head, &target, limit, &reads);
+            lock(&slots).insert(target, if made { Slot::Ready } else { Slot::Broken });
+        });
+        match builder {
+            Ok(builder) => lock(&self.builders).push(builder),
+            Err(_) => {
+                lock(&self.formats).insert(path, Slot::Broken);
+            }
+        }
+        None
+    }
+
+    /// Deletes a format that would not load; this request goes on without.
+    fn drop_format(&self, path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(sources_of(path));
+        lock(&self.formats).insert(path.to_path_buf(), Slot::Broken);
     }
 
     /// Whether a formula RaTeX refused goes to TeX.
@@ -473,9 +595,14 @@ impl<'a> Tex<'a> {
 
     /// What this request's TeX runs may read besides their folder and the
     /// system's programs: the TeX trees, texmf.cnf files and the package
-    /// files kpsewhich found. Any other folder a run reads is added here.
+    /// files kpsewhich found, and the folder of the preamble's formats,
+    /// which latex loads with -fmt (made by the renderer, never by a run;
+    /// left out while it does not exist yet). Any other folder a run reads
+    /// is added here.
     fn reads(&self) -> Vec<PathBuf> {
-        installed(&self.cfg.packages).reads.clone()
+        let mut reads = installed(&self.cfg.packages).reads.clone();
+        reads.extend(self.format_dir.iter().cloned());
+        reads
     }
 
     /// The results of `jobs`, in order, a few side by side.
@@ -496,6 +623,7 @@ impl<'a> Tex<'a> {
                 });
             }
         });
+        self.wait_for_formats();
         if self.wrote.load(Ordering::Relaxed) {
             cache::prune();
         }
@@ -648,6 +776,11 @@ impl<'a> Tex<'a> {
     /// The preamble, up to and with \begin{document}; `extra` lines come
     /// after the built-in packages.
     fn preamble(&self, extra: &[String]) -> String {
+        self.head(extra) + "\\begin{document}\n"
+    }
+
+    /// The preamble up to \begin{document}: what a format holds.
+    fn head(&self, extra: &[String]) -> String {
         let have = &installed(&self.cfg.packages).names;
         let has = |name: &str| have.contains(&format!("{name}.sty"));
         let mut lines = vec![r"\documentclass[10pt]{article}".to_string()];
@@ -697,7 +830,6 @@ impl<'a> Tex<'a> {
         lines.push(unicode_math());
         lines.push(COMPAT.into());
         lines.push(r"\pagestyle{empty}".into());
-        lines.push(r"\begin{document}".into());
         lines.join("\n") + "\n"
     }
 
@@ -747,18 +879,27 @@ impl<'a> Tex<'a> {
         (full * scale.min(fits).min(1.0)).round().max(1.0)
     }
 
-    /// Writes f.tex and runs latex on it: the log, or why there is none.
-    fn latex(&self, dir: &Workdir, document: &str, own: Duration) -> Result<String, Failure> {
+    /// Writes f.tex and runs latex on it, from `format` when given (then
+    /// the document starts at \begin{document}): the log, or why there is
+    /// none.
+    fn latex(&self, dir: &Workdir, document: &str, own: Duration, format: Option<&Path>) -> Result<String, Failure> {
         std::fs::write(dir.file("f.tex"), document)
             .map_err(|e| Failure::Passing(format!("renderer could not write the TeX file: {e}")))?;
         let (limit, by_budget) = self.time_for(own)?;
-        let argv = [
-            "latex",
-            "-no-shell-escape",
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            "f.tex",
-        ];
+        // pdfTeX takes the format's name as its program name too, which
+        // picks the settings of texmf.cnf (font memory, search paths):
+        // -progname keeps those of latex, as a run without a format has.
+        let format = format.map(|path| [format!("-fmt={}", path.display()), "-progname=latex".to_string()]);
+        let argv: Vec<&str> = ["latex"]
+            .into_iter()
+            .chain(format.iter().flatten().map(String::as_str))
+            .chain([
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "f.tex",
+            ])
+            .collect();
         let outcome = sandbox::run(&argv, &dir.path, limit, None, Reads::Tex(&self.reads()));
         let log = sandbox::read_text(&dir.file("f.log"), LOG_READ).unwrap_or_default();
         match outcome {
@@ -801,20 +942,25 @@ impl<'a> Tex<'a> {
         } else {
             (r"\sbox0{", r"\usebox0".to_string())
         };
-        let extra = if diagram {
-            vec![r"\usepackage{tikz-cd}".to_string()]
-        } else {
-            // dvipng draws nothing for a mirrored, scaled or rotated box
-            // (its specials are PostScript): the content, as is.
-            vec![MIRRORLESS.to_string()]
-        };
-        let document = format!(
-            "{preamble}{cjk_open}\\setlength\\PreviewBorder{{{border}pt}}\\begin{{preview}}{open}{colour}${style} {latex}\n$}}\
+        let head = self.head(&formula_extra(diagram));
+        let body = format!(
+            "\\begin{{document}}\n{cjk_open}\\setlength\\PreviewBorder{{{border}pt}}\\begin{{preview}}{open}{colour}${style} {latex}\n$}}\
              \\typeout{{TSDIM \\the\\wd0,\\the\\ht0,\\the\\dp0}}{draw}\\end{{preview}}{cjk_close}\n\\end{{document}}\n",
-            preamble = self.preamble(&extra),
         );
         let own = if diagram { PICTURE_TIMEOUT } else { FORMULA_TIMEOUT };
-        let log = self.latex(&dir, &document, own)?;
+        let log = match self.format_for(&head, own) {
+            Some(format) => match self.latex(&dir, &body, own, Some(&format)) {
+                // TeX opens the log as it starts on f.tex: with none, the
+                // format did not load (cut short, corrupt, another
+                // pdfTeX's, deleted). A TeX error has a log and stands.
+                Err(Failure::Refused(_)) if !dir.file("f.log").exists() => {
+                    self.drop_format(&format);
+                    self.latex(&dir, &(head + &body), own, None)?
+                }
+                run => run?,
+            },
+            None => self.latex(&dir, &(head + &body), own, None)?,
+        };
         let (wd, ht, dp) = measured(&log).ok_or_else(|| Failure::Refused("TeX made no page".into()))?;
 
         // Drawn smaller to fit the reply (or not at all below MIN_SCALE):
@@ -977,7 +1123,8 @@ impl<'a> Tex<'a> {
             preamble = self.preamble(&extra),
             picture = source.picture,
         );
-        let log = self.latex(&dir, &document, PICTURE_TIMEOUT)?;
+        // No format: a block's libraries and packages are its own.
+        let log = self.latex(&dir, &document, PICTURE_TIMEOUT, None)?;
         let (wd, ht, dp) = measured(&log).ok_or_else(|| Failure::Refused("TeX made no page".into()))?;
         let (cw, ch) = (f64::from(self.cell.width), f64::from(self.cell.height));
         let pt_px = self.cfg.pt_px;
@@ -1049,6 +1196,183 @@ fn user_first(macros: &str) -> String {
         }
     }
     seen.iter().map(|name| format!(r"\let{name}\relax")).collect()
+}
+
+/// The lines a formula's preamble adds to the built-in packages, or a
+/// tikz-cd diagram's: two preambles, two formats.
+fn formula_extra(diagram: bool) -> Vec<String> {
+    if diagram {
+        vec![r"\usepackage{tikz-cd}".to_string()]
+    } else {
+        // dvipng draws nothing for a mirrored, scaled or rotated box (its
+        // specials are PostScript): the content, as is.
+        vec![MIRRORLESS.to_string()]
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes the format of a preamble `head` at `target`: latex -ini loads
+/// LaTeX's format, reads the preamble and dumps, in a work folder with the
+/// limits of any run, reading what a formula's run may (`reads`). The
+/// files it read (-recorder lists them) are kept beside it with their
+/// stamps, as `<key>.deps`: the key names only the packages the preamble
+/// asks for, not the files they read in turn. Each file is copied next to
+/// `target` under a temporary name, then renamed, so no run, here or in
+/// another renderer, reads half a format; the format goes first, so a
+/// format is never found beside the list of a newer one. Its job is named
+/// f, as a formula's is, in case a package keeps \jobname. False when it
+/// could not be made.
+fn build_format(head: &str, target: &Path, limit: Duration, reads: &[PathBuf]) -> bool {
+    let Some(folder) = target.parent() else {
+        return false;
+    };
+    let Ok(dir) = Workdir::new() else {
+        return false;
+    };
+    if std::fs::write(dir.file("f.tex"), format!("{head}\\dump\n")).is_err() {
+        return false;
+    }
+    let started = SystemTime::now();
+    let argv = [
+        "latex",
+        "-ini",
+        "-recorder",
+        "-jobname=f",
+        "-no-shell-escape",
+        "-interaction=nonstopmode",
+        "-halt-on-error",
+        "&latex",
+        "f.tex",
+    ];
+    if !sandbox::run(&argv, &dir.path, limit, None, Reads::Tex(reads)).ok() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(dir.file("f.fmt")) else {
+        return false;
+    };
+    let Some(sources) = sources_read(&dir, started) else {
+        return false;
+    };
+    let made = !bytes.is_empty()
+        && cache::private_dir(folder)
+        && install(target, &bytes)
+        && install(&sources_of(target), sources.to_string().as_bytes());
+    if made {
+        prune_formats(folder);
+    }
+    made
+}
+
+/// Writes `bytes` to `target` by a private temporary file renamed.
+fn install(target: &Path, bytes: &[u8]) -> bool {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    let tmp = folder.join(format!(
+        ".{}.{}.{:?}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if cache::write_private(&tmp, bytes).is_err() || std::fs::rename(&tmp, target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// The list of the files a format was made from, beside it.
+fn sources_of(format: &Path) -> PathBuf {
+    format.with_extension("deps")
+}
+
+/// The stamps of the files the format dump in `dir` read, from its f.fls:
+/// those found by search, with absolute paths (f.tex, in the work folder,
+/// is named by a relative one), texmf.cnf and latex.fmt among them. None
+/// when there is no list, or a file changed while the dump ran (its
+/// change time, which a copy that keeps the old modified time sets too,
+/// is not before the start): the format may hold either version.
+fn sources_read(dir: &Workdir, started: SystemTime) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let list = sandbox::read_text(&dir.file("f.fls"), LOG_READ)?;
+    let files: std::collections::BTreeSet<&Path> = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("INPUT "))
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .collect();
+    let start = started.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let mut stamps = Vec::new();
+    for file in files {
+        let meta = std::fs::metadata(file).ok()?;
+        let changed = Duration::new(
+            u64::try_from(meta.ctime()).ok()?,
+            u32::try_from(meta.ctime_nsec()).ok()?,
+        );
+        if changed >= start {
+            return None;
+        }
+        stamps.push(stamp(file)?);
+    }
+    (!stamps.is_empty()).then_some(Value::Array(stamps))
+}
+
+/// Whether every file the format at `format` was made from has the stamp
+/// it had then: a hundred or two stats. False without the list.
+fn sources_unchanged(format: &Path) -> bool {
+    let Some(list) = sandbox::read_text(&sources_of(format), 1 << 20) else {
+        return false;
+    };
+    let Ok(stamps) = serde_json::from_str::<Vec<Value>>(&list) else {
+        return false;
+    };
+    !stamps.is_empty()
+        && stamps.iter().all(|old| {
+            old.get(0)
+                .and_then(Value::as_str)
+                .is_some_and(|path| stamp(Path::new(path)).as_ref() == Some(old))
+        })
+}
+
+/// Marks a file as used now: pruned last.
+fn touch(path: &Path) {
+    let _ = std::fs::File::options()
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now()));
+}
+
+/// Keeps the MAX_FORMATS formats used last with their lists of files, and
+/// deletes the lists of formats gone and temporary files a killed renderer
+/// left.
+fn prune_formats(folder: &Path) {
+    let Ok(listing) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut formats = Vec::new();
+    for entry in listing.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let orphan = name.ends_with(".deps") && !entry.path().with_extension("fmt").exists();
+        let stale = name.ends_with(".tmp") && now.duration_since(modified).is_ok_and(|age| age > STALE_TMP);
+        if name.ends_with(".fmt") {
+            formats.push((modified, entry.path()));
+        } else if orphan || stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    formats.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in formats.into_iter().skip(MAX_FORMATS) {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(sources_of(&path));
+    }
 }
 
 /// Why the test formula or diagram of `--check` gave no picture.
@@ -1331,7 +1655,7 @@ mod tests {
                     "{}\\setlength\\PreviewBorder{{1pt}}\\begin{{preview}}$\\textstyle {latex}$\\end{{preview}}\n\\end{{document}}\n",
                     tex.preamble(&[])
                 );
-                tex.latex(&dir, &document, FORMULA_TIMEOUT).unwrap();
+                tex.latex(&dir, &document, FORMULA_TIMEOUT, None).unwrap();
                 let ink = fit::crop_to_ink(&tex.dvipng(&dir, tex.full_dpi().round()).unwrap());
                 let base_row = ink.height as i64 - ink.depth;
                 let w = ink.width as usize;
@@ -1363,7 +1687,7 @@ mod tests {
                 "{}\\setlength\\PreviewBorder{{1pt}}\\begin{{preview}}\\setbox0\\hbox{{$\\textstyle HEL$}}\\typeout{{TSDIM \\the\\wd0,\\the\\ht0,\\the\\dp0}}\\box0\\end{{preview}}\n\\end{{document}}\n",
                 tex.preamble(&[])
             );
-            let log = tex.latex(&dir, &document, FORMULA_TIMEOUT).unwrap();
+            let log = tex.latex(&dir, &document, FORMULA_TIMEOUT, None).unwrap();
             let (_, _, dp) = measured(&log).unwrap();
             let ink = fit::crop_to_ink(&tex.diagram_ink(&dir, tex.full_dpi().round(), dp + 1.0).unwrap());
             let base_row = ink.height as i64 - ink.depth;
@@ -1373,6 +1697,174 @@ mod tests {
                 .find(|&y| (0..w).any(|x| ink.rgba[(y * w + x) * 4 + 3] >= 128))
                 .unwrap() as i64;
             assert_eq!(last_solid, base_row - 1, "at {pt_px} px/pt");
+        }
+    }
+
+    /// A fresh folder for a test's formats, never the user's cache.
+    fn format_folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("typeset-fmt-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// A formula drawn from the format is the one drawn from the whole
+    /// preamble: the same picture, size and baseline, or the same error.
+    /// The first formula of a request is drawn while the format is made.
+    #[test]
+    fn a_formula_from_the_format_is_drawn_as_from_the_preamble() {
+        if !tex_here() {
+            return;
+        }
+        let tools = Tools::find();
+        let cfg = options();
+        let cell = Cell { width: 19, height: 42 };
+        let folder = format_folder("same");
+        let mut whole = Tex::new(&cfg, cell, "#000000");
+        whole.format_dir = None;
+        let mut fast = Tex::new(&cfg, cell, "#000000");
+        fast.format_dir = Some(folder.clone());
+        if fast.format_path("").is_none() {
+            eprintln!("note: latex.fmt not found, format test skipped");
+            return;
+        }
+        let diagrams = tools.dvips && tools.gs && has_package(&cfg.packages, "tikz-cd");
+        if !diagrams {
+            eprintln!("note: dvips, gs or tikz-cd missing, the diagram's format test skipped");
+        }
+        for diagram in [false, true] {
+            if diagram && !diagrams {
+                continue;
+            }
+            let head = fast.head(&formula_extra(diagram));
+            let path = fast.format_path(&head).expect("latex.fmt found");
+            let formulas: &[&str] = if diagram {
+                &[r#"\begin{tikzcd} A \arrow[r, "f"] & B \end{tikzcd}"#]
+            } else {
+                // siunitx, the Unicode table, MIRRORLESS, a CSS colour, CJK,
+                // and a font at each size up to 99pt: past latex's font
+                // memory (font_mem_size.latex in texmf.cnf), which a run
+                // from the format must read as a run without it does.
+                &[
+                    r"\SI{41}{\metre\per\second}",
+                    r"α ≤ \reflectbox{b} \color{crimson}{x} \text{漢}",
+                    r"\foo",
+                    r"\text{\count1=5 \loop{\fontsize{\the\count1.5}{1}\selectfont x}\advance\count1 by 1 \ifnum\count1<100 \repeat}",
+                ]
+            };
+            if diagram {
+                assert!(
+                    build_format(&head, &path, PICTURE_TIMEOUT, &fast.reads()),
+                    "the format is made"
+                );
+            } else {
+                let first = fast.formula("x^2", false, false);
+                assert!(matches!(first, Ok(ItemResult::Picture { .. })), "{first:?}");
+                fast.wait_for_formats();
+            }
+            assert!(path.is_file(), "the format is made");
+            // With the files it read, those the packages it names load too.
+            assert!(sources_unchanged(&path), "its files are listed as they are");
+            let sources = std::fs::read_to_string(sources_of(&path)).unwrap();
+            assert!(sources.contains("/amsopn.sty\""), "amsmath's own files are listed");
+            for latex in formulas {
+                let drawn = |tex: &Tex| format!("{:?}", tex.formula(latex, true, diagram));
+                assert_eq!(drawn(&fast), drawn(&whole), "{latex}");
+            }
+            assert_eq!(
+                lock(&fast.formats).get(&path),
+                Some(&Slot::Ready),
+                "the format was used"
+            );
+        }
+        let refused = fast.formula(r"\foo", false, false);
+        assert!(
+            matches!(&refused, Err(Failure::Refused(error)) if error == r"! Undefined control sequence. \foo"),
+            "{refused:?}"
+        );
+        drop(fast);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A format that will not load (cut short, or no format at all) is
+    /// deleted with its list of files, and the formula is drawn from the
+    /// whole preamble.
+    #[test]
+    fn a_broken_format_is_dropped_and_the_formula_still_drawn() {
+        if !tex_here() {
+            return;
+        }
+        let cfg = options();
+        for broken in ["cut-short", "not-a-format"] {
+            let folder = format_folder(broken);
+            let mut tex = Tex::new(&cfg, Cell { width: 19, height: 42 }, "#000000");
+            tex.format_dir = Some(folder.clone());
+            if tex.format_path("").is_none() {
+                eprintln!("note: latex.fmt not found, format test skipped");
+                return;
+            }
+            let head = tex.head(&formula_extra(false));
+            let path = tex.format_path(&head).expect("latex.fmt found");
+            assert!(
+                build_format(&head, &path, PICTURE_TIMEOUT, &tex.reads()),
+                "the format is made"
+            );
+            let bytes = if broken == "cut-short" {
+                let whole = std::fs::read(&path).unwrap();
+                whole[..whole.len() / 3].to_vec()
+            } else {
+                b"not a format\n".to_vec()
+            };
+            std::fs::write(&path, bytes).unwrap();
+            let drawn = tex.formula("x^2", false, false);
+            assert!(matches!(drawn, Ok(ItemResult::Picture { .. })), "{broken}: {drawn:?}");
+            assert!(!path.exists(), "{broken}: the format is deleted");
+            assert!(!sources_of(&path).exists(), "{broken}: with its list");
+            assert_eq!(lock(&tex.formats).get(&path), Some(&Slot::Broken), "{broken}");
+            drop(tex);
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    /// A format one of whose files has changed since it was made, or that
+    /// has no list of them, is not loaded: it is made again.
+    #[test]
+    fn a_format_whose_files_changed_is_made_again() {
+        if !tex_here() {
+            return;
+        }
+        let cfg = options();
+        for case in ["changed", "no-list"] {
+            let folder = format_folder(case);
+            let mut tex = Tex::new(&cfg, Cell { width: 19, height: 42 }, "#000000");
+            tex.format_dir = Some(folder.clone());
+            if tex.format_path("").is_none() {
+                eprintln!("note: latex.fmt not found, format test skipped");
+                return;
+            }
+            let head = tex.head(&formula_extra(false));
+            let path = tex.format_path(&head).expect("latex.fmt found");
+            assert!(
+                build_format(&head, &path, PICTURE_TIMEOUT, &tex.reads()),
+                "the format is made"
+            );
+            let list = sources_of(&path);
+            if case == "changed" {
+                // As when a file grows by a byte: its size is not the one listed.
+                let mut stamps: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+                stamps[0][1] = json!(stamps[0][1].as_u64().unwrap() + 1);
+                std::fs::write(&list, Value::Array(stamps).to_string()).unwrap();
+            } else {
+                std::fs::remove_file(&list).unwrap();
+            }
+            assert!(!sources_unchanged(&path), "{case}");
+            let drawn = tex.formula("x^2", false, false);
+            assert!(matches!(drawn, Ok(ItemResult::Picture { .. })), "{case}: {drawn:?}");
+            tex.wait_for_formats();
+            assert_eq!(lock(&tex.formats).get(&path), Some(&Slot::Ready), "{case}: made again");
+            assert!(sources_unchanged(&path), "{case}: with a list of the files as they are");
+            drop(tex);
+            std::fs::remove_dir_all(&folder).unwrap();
         }
     }
 

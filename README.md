@@ -240,14 +240,14 @@ Measured from process start to exit, as Claude Code runs `typeset-render` (one r
 | Formulas | 4 ms | 18 ms |
 | Chemistry (`\ce`) | 9 ms | |
 | Chinese text (`\text{速度}`) | 15 ms | |
-| TeX fallback (`\SI{1.5}{\metre}`) | 340 ms, then 3 ms from disk | |
+| TeX fallback (`\SI{1.5}{\metre}`) | 200 ms (400 ms the first time, while its preamble is made into a format), then 3 ms from disk | |
 | A ` ```tikz ` block | 460 ms, then 4 ms from disk | |
 
 <details>
 <summary><strong>How it stays fast</strong></summary>
 
 - RaTeX parses and lays out a formula in well under a millisecond; the fonts are built into the program. The CJK font is looked up only for a batch with CJK text, and the choice is kept in `~/.cache/typeset/cjk-font`.
-- A formula goes to TeX only when RaTeX refuses it, and a TeX picture is kept on disk in `~/.cache/typeset/tex` (2000 pictures or 200 MB at most), so each one costs a TeX run once. Several TeX runs in one call go four at a time.
+- A formula goes to TeX only when RaTeX refuses it, and a TeX picture is kept on disk in `~/.cache/typeset/tex` (2000 pictures or 200 MB at most), so each one costs a TeX run once. That run loads the preamble from a format file made once and kept in `~/.cache/typeset/fmt` (the 8 used last), which halves it. Several TeX runs in one call go four at a time.
 - Formulas asked for within 30 ms share one call of up to 16. Formulas found while a reply streams gather for up to 400 ms, also while a call is running, so a long reply costs a few calls.
 - Each reply is parsed once, and a reply whose pictures are ready returns its last drawing. When pictures arrive, only the replies that waited for them are drawn again. Pictures stay in memory for the session.
 
@@ -303,7 +303,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 - **The renderer could not be downloaded.** The notice says why: `could not download` (offline, a proxy; `curl` must reach github.com), `failed its sha256 check` (the file was deleted and never run), `no release binary ... yet` (this version's release sums are not merged yet: build from a clone), or `no renderer for <os> <arch>` (no build for this platform: build from a clone). The mod tries again every minute (after a failed sha256 check, first after five minutes, then twice as long each time, up to an hour) and draws formulas once it succeeds. Deleting `~/.cache/typeset/bin` makes it download afresh.
 - **CJK text in a formula is missing or in the wrong font.** `/typeset status` names the CJK font; set `cjkFont`, or delete `~/.cache/typeset/cjk-font` after installing a new font.
 - **The old cache.** Versions before 4.0.0 kept pictures in `~/.cache/claude-inline-math`; it is no longer used and can be deleted.
-- **A TeX picture is stale** (after a TeX Live update, say). TeX pictures are kept in `~/.cache/typeset/tex`; delete the folder, then `/typeset clear`. Installing a package needs neither: formulas are typeset again with it.
+- **A TeX picture is stale** (after a TeX Live update, say). TeX pictures are kept in `~/.cache/typeset/tex`; delete the folder, then `/typeset clear`. Installing a package needs neither: formulas are typeset again with it. The preamble's format in `~/.cache/typeset/fmt` is made again by itself when LaTeX's own format or any file it was made from changes; deleting that folder is safe too.
 - **A tikz block shows as source.** The dim line under it says why: TeX Live or Ghostscript missing (`/typeset status` lists the TeX tools), a `\usepackage` that is not allowed, or TeX's own error.
 - **Formulas sit too high or too low.** Set `baseline` for your font, and `cell` if tmux reports the wrong size (`tmux display -p '#{client_cell_width}x#{client_cell_height}'`).
 - **Formulas are too large or too small.** Change `ptPx`.
