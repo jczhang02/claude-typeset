@@ -1,9 +1,9 @@
 {
   "version": "4.1.0",
   "targets": {
-    "x86_64-unknown-linux-musl": "",
-    "aarch64-unknown-linux-musl": "",
-    "aarch64-apple-darwin": "",
-    "x86_64-apple-darwin": ""
+    "x86_64-unknown-linux-musl": "cddae910dd8eb59554c846dcd6a77f4bf2578c2f63782dcb8d91474f85d99f16",
+    "aarch64-unknown-linux-musl": "bcaf24e850f4766469a994dffc496e9d8cccac5900be626bcd538fe651520bfb",
+    "aarch64-apple-darwin": "ed8c788f2ba6ad228afd1b541ad2cd7466e1750e8de4e79cbf3be36657a374f1",
+    "x86_64-apple-darwin": "055cbc67f7018a4ea1a2256e2597bfee96eb63a68685cde86500d4928d823a5f"
   }
 }
