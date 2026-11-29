@@ -358,7 +358,8 @@ that every label appears as written.
 
 ## What does not draw
 
-A formula the engine refuses (and TeX, when installed) shows as its
+A formula the engine refuses (and TeX, when installed) shows in the
+theme's error colour, inline as its LaTeX source and display as its
 Unicode stand-in, and `/typeset status` lists the error. From the
 corpora, without TeX Live (the TeX fallback draws most package commands
 and LaTeX commands below; see "TeX fallback"):

@@ -140,7 +140,10 @@ const cacheLimits = { entries: CACHE_LIMIT, bytes: CACHE_BYTES }
 // for (text instead): more formulas on screen than the cache holds must not
 // turn into a render-and-redraw loop.
 const RENDER_LIMIT = 3
-const RETRIES = 2 // for a formula that failed for a passing reason, not one TeX refused
+// Asked again for a formula that failed for a passing reason (the renderer
+// timed out or crashed, a TeX tool failed, a font's bitmap could not be
+// made), not one TeX refused.
+const RETRIES = 2
 const ERROR_LOG = 20
 
 let settings: Settings = DEFAULTS
@@ -288,7 +291,7 @@ function isDrawing(value: unknown): value is Drawing {
  * commands, `\timeout` among them, after a prefix).
  */
 function isTransient(error: string): boolean {
-  return /^(?:timeout:|renderer could not|(?:dvipng|dvips|Ghostscript) )/.test(error)
+  return /^(?:timeout:|renderer could not|(?:dvipng|dvips|Ghostscript) |no bitmap of the font )/.test(error)
 }
 
 function lastLine(text: string): string {
@@ -532,12 +535,19 @@ function takeBatch(tex: boolean): Job[] {
   return batch
 }
 
+/**
+ * Keeps what `job` came to under `storeKey`. A failure for a passing reason
+ * (`transient`) is asked for again RETRIES times; then it is kept as not
+ * the formula's own (`isBackend`), so it draws as its Unicode stand-in, not
+ * as a formula that failed to typeset.
+ */
 function settle(job: Job, result: Result, storeKey: string, transient: boolean) {
   if (transient) {
     const tries = (retries.get(job.key) ?? 0) + 1
     retries.set(job.key, tries)
     if (tries <= RETRIES) return // not kept: the next draw asks again
   }
+  const kept = transient && 'error' in result ? { ...result, isBackend: true } : result
   if ('error' in result) {
     // "not a tree" only sends a flowchart back to beautiful-mermaid, which draws it: no error to report.
     if (!result.error.startsWith('not a tree')) errors.push({ latex: job.ref.latex, error: result.error })
@@ -546,7 +556,7 @@ function settle(job: Job, result: Result, storeKey: string, transient: boolean) 
     renders.set(storeKey, (renders.get(storeKey) ?? 0) + 1)
     if (renders.size > 4 * CACHE_LIMIT) renders.clear()
   }
-  remember(storeKey, result)
+  remember(storeKey, kept)
 }
 
 /** Does a failed run mean the renderer cannot run at all? */
@@ -652,7 +662,7 @@ async function runBatch($: EngineInterface, batch: Job[]): Promise<Job[]> {
     // Nothing kept when the renderer cannot run: once a check finds it again
     // (downloaded, built), the redraw asks for these formulas afresh.
     if (outcome.down) reportDown(outcome.failure)
-    else for (const job of batch) settle(job, { error: outcome.failure }, job.key, outcome.transient)
+    else for (const job of batch) settle(job, { error: outcome.failure, isBackend: true }, job.key, outcome.transient)
 
     return []
   }
