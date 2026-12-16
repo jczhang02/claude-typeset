@@ -615,6 +615,21 @@ function withoutShapes(text: string): string {
 
 const HEADS = /[▲▼◄►◥◤◢◣]/g
 
+// A cell of a box outline or an edge: a line, box-drawing or shape character.
+const LINE = /[\u2500-\u257f\u25a0-\u25ff\u2310-\u231f]/
+
+// The library writes an edge label over its line and leaves the label's
+// spaces blank, so the line shows through them (`─two─words►`). Only a
+// horizontal line may: a `│` or `┬` there is another line crossing the label.
+function labelCount(text: string, label: string): number {
+  const pattern = label
+    .split(' ')
+    .map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[ ─━┄┅┈┉╌╍═]')
+
+  return text.match(new RegExp(pattern, 'g'))?.length ?? 0
+}
+
 /**
  * Did the library drop or cut an edge? It reports the edges it could not
  * route (a loop that would run over another edge or a connector) and how many
@@ -647,7 +662,7 @@ function lostEdge(report: AsciiLayoutReport | null, rows: DiagramSegment[][], gl
     }
   }
   for (const [line, count] of wanted) {
-    if (line !== '' && text.split(line).length - 1 < count) {
+    if (line !== '' && labelCount(text, line) < count) {
       return true
     }
   }
@@ -689,8 +704,7 @@ function gridOf(rows: DiagramSegment[][]): GridCell[][] {
 function misplacedLine(rows: DiagramSegment[][]): boolean {
   const grid = gridOf(rows)
   const at = (r: number, c: number): string => grid[r]?.[c]?.text ?? ' '
-  // A cell of a box outline or an edge: a line, box-drawing or shape character.
-  const drawn = (r: number, c: number): boolean => /[\u2500-\u257f\u25a0-\u25ff\u2310-\u231f]/.test(at(r, c))
+  const drawn = (r: number, c: number): boolean => LINE.test(at(r, c))
   for (const [r, row] of grid.entries()) {
     for (const [c, cell] of row.entries()) {
       if (cell.role !== 'border' && cell.role !== 'edge') {
@@ -720,7 +734,9 @@ function misplacedLine(rows: DiagramSegment[][]): boolean {
       if (inside.some(inner => '┌╭◇'.includes(inner.text))) {
         continue
       }
-      if (inside.some(inner => (inner.role === 'border' || inner.role === 'edge') && inner.text !== ' ')) {
+      // The library colours some label text as border (the colon of
+      // "Validate: schema v2"), so only a line character counts.
+      if (inside.some(inner => (inner.role === 'border' || inner.role === 'edge') && LINE.test(inner.text))) {
         return true
       }
     }
