@@ -276,7 +276,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 | `foreground` | `auto` | Formula colour. `auto` follows the desktop's light or dark scheme (Catppuccin Latte text `#4c4f69`, Mocha text `#cdd6f4`); or `#rrggbb`. |
 | `cell` | `auto` | One character cell in pixels. `auto` asks tmux, then the terminal; or `WxH`, such as `19x42`. |
 | `baseline` | `0.773` | Where the font's baseline sits in a cell, from the top, as a fraction of the cell height. 0.773 is JetBrains Mono. |
-| `ptPx` | `3.4` | Formula size in pixels per TeX point (a formula's body size is 10 pt). 3.4 matches a 12 pt font with 42 px cells. |
+| `ptPx` | unset | Formula size in pixels per TeX point (a formula's body size is 10 pt). Unset, it follows the cell height: 3.4 at 42 px cells (a 12 pt font), in proportion for others, so formulas keep to the font size on any screen. |
 | `minShrink` | `0.8` | How far an inline formula may shrink to stay on one row before it takes more rows. |
 | `thicken` | `1.8` | Makes the antialiased edges of thin strokes more opaque (alpha $a$ drawn as $1 - (1 - a)^{t}$), so formulas read as firmly as the terminal font. `1` draws them as the engine does. |
 | `promptHint` | `true` | Add a short note (under 100 tokens) to Claude's system prompt: write math as `$...$` and `$$...$$`, never in code blocks; mermaid blocks draw as diagrams (`mindmap` for hierarchies), tikz blocks as pictures. |
@@ -306,7 +306,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 - **A TeX picture is stale** (after a TeX Live update, say). TeX pictures are kept in `~/.cache/typeset/tex`; delete the folder, then `/typeset clear`. Installing a package needs neither: formulas are typeset again with it. The preamble's format in `~/.cache/typeset/fmt` is made again by itself when LaTeX's own format or any file it was made from changes; deleting that folder is safe too.
 - **A tikz block shows as source.** The dim line under it says why: TeX Live or Ghostscript missing (`/typeset status` lists the TeX tools), a `\usepackage` that is not allowed, or TeX's own error.
 - **Formulas sit too high or too low.** Set `baseline` for your font, and `cell` if tmux reports the wrong size (`tmux display -p '#{client_cell_width}x#{client_cell_height}'`).
-- **Formulas are too large or too small.** Change `ptPx`.
+- **Formulas are too large or too small.** Check that `cell` is right (`/typeset status`), then set `ptPx`.
 - **Formulas look faint or thin beside the text.** Raise `thicken` (2 to 2.5). On a desktop scaled by a fraction (1.25, 1.5) the compositor shrinks the whole window, which thins strokes further.
 - **One formula shows as text in the error colour.** The engine refused it (and TeX too, when installed); `/typeset status` lists recent errors. Check [docs/compatibility.md](docs/compatibility.md).
 - **A diagram shows as source.** The dim line under it says why. A wider window helps when it is too wide.

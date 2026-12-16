@@ -4,7 +4,7 @@
 //!     {"items": [{"latex": str, "display": bool, "kind": "tikz" | "diagram"?,
 //!                 "engine": "tex"?, "ratexError": str?}, ...],
 //!      "options": {"fg": "auto" | "#rrggbb", "cell": "auto" | "WxH",
-//!                  "baseline": 0.773, "ptPx": 3.4, "minShrink": 0.8,
+//!                  "baseline": 0.773, "ptPx": "auto" | 3.4, "minShrink": 0.8,
 //!                  "thicken": 1.8, "maxColumns": 255, "cjkFont": str,
 //!                  "packages": [str, ...], "macros": str,
 //!                  "texFallback": true, "deferTex": false}}
@@ -47,6 +47,10 @@ pub const MAX_TIKZ: usize = 16000; // characters of a ```tikz block (a pgfplots 
 const MAX_USER_PACKAGES: usize = 64;
 const MAX_MACROS: usize = 64 * 1024;
 const MAX_RATEX_ERROR: usize = 1000; // characters of a "ratexError" sent back
+// 3.4 px/pt matches a 12 pt font in 42 px cells; scaling with the cell keeps
+// formulas at the font's size when the cell changes with the screen or font.
+const AUTO_PT_PX_PER_CELL_PX: f64 = 3.4 / 42.0;
+const PT_PX_RANGE: (f64, f64) = (0.5, 20.0);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -54,6 +58,7 @@ pub struct Options {
     pub cell: String,
     pub baseline: f64,
     pub pt_px: f64,
+    pub pt_px_auto: bool,
     pub min_shrink: f64,
     pub thicken: f64,
     pub max_columns: u32,
@@ -127,7 +132,10 @@ pub fn parse_options(raw: &Value) -> Options {
         fg: text("fg", "auto"),
         cell: text("cell", "auto"),
         baseline: number(raw, "baseline", 0.773, 0.05, 0.95),
-        pt_px: number(raw, "ptPx", 3.4, 0.5, 20.0),
+        pt_px: number(raw, "ptPx", 3.4, PT_PX_RANGE.0, PT_PX_RANGE.1),
+        // Absent (or a bad value) is 'auto' too: hooks before it always sent a number.
+        pt_px_auto: !matches!(raw.get("ptPx"), Some(Value::Number(n))
+            if n.as_f64().is_some_and(|v| (PT_PX_RANGE.0..=PT_PX_RANGE.1).contains(&v))),
         min_shrink: number(raw, "minShrink", 0.8, MIN_SCALE, 1.0),
         thicken: number(raw, "thicken", 1.8, 1.0, 4.0),
         max_columns: number(raw, "maxColumns", f64::from(MAX_BOX), 1.0, f64::from(MAX_BOX)) as u32,
@@ -137,6 +145,15 @@ pub fn parse_options(raw: &Value) -> Options {
         macros,
         tex_fallback: raw.get("texFallback").and_then(Value::as_bool).unwrap_or(true),
         defer_tex: raw.get("deferTex").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+impl Options {
+    pub fn fit_to_cell(&mut self, cell: Cell) {
+        if !self.pt_px_auto {
+            return;
+        }
+        self.pt_px = (AUTO_PT_PX_PER_CELL_PX * f64::from(cell.height)).clamp(PT_PX_RANGE.0, PT_PX_RANGE.1);
     }
 }
 
@@ -256,5 +273,24 @@ mod tests {
             unreachable!()
         };
         assert_eq!(error, printable(raw));
+    }
+
+    #[test]
+    fn an_auto_pt_px_follows_the_cell_height() {
+        let cell = |height| Cell { width: 12, height };
+        for raw in [
+            serde_json::json!({ "ptPx": "auto" }),
+            serde_json::json!({}),
+            serde_json::json!({ "ptPx": 99 }),
+        ] {
+            let mut cfg = parse_options(&raw);
+            cfg.fit_to_cell(cell(42));
+            assert!((cfg.pt_px - 3.4).abs() < 1e-9, "{raw}");
+            cfg.fit_to_cell(cell(26));
+            assert!((cfg.pt_px - 3.4 * 26.0 / 42.0).abs() < 1e-9, "{raw}");
+        }
+        let mut cfg = parse_options(&serde_json::json!({ "ptPx": 2.5 }));
+        cfg.fit_to_cell(cell(26));
+        assert_eq!(cfg.pt_px, 2.5);
     }
 }

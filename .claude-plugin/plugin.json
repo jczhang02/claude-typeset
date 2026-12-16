@@ -36,8 +36,7 @@
     "ptPx": {
       "type": "number",
       "title": "Formula scale",
-      "description": "Pixels per TeX point. Larger draws bigger formulas; 3.4 matches a 12 pt terminal font at 42 px cells.",
-      "default": 3.4,
+      "description": "Pixels per TeX point; larger draws bigger formulas. Unset, formulas follow the cell height: 3.4 at 42 px cells (a 12 pt font), in proportion for others.",
       "min": 1,
       "max": 12
     },
