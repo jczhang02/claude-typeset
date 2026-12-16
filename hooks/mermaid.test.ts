@@ -353,6 +353,26 @@ describe('flowcharts', () => {
     }
   })
 
+  test('an edge label of several words is drawn, the line showing through its spaces', () => {
+    const sources = [
+      'flowchart LR\n  A[浏览器请求 /api/user] --> B[auth 中间件]\n  B -->|缺少 Authorization header| C[返回 401]\n  B -->|header 正确| D[返回用户数据]',
+      'flowchart LR\n  A[Commit] -- push to main --> B[CI]\n  B -- tests pass --> C[Deploy]',
+      'flowchart LR\n  A -.->|"call API (retry 3x)"| B\n  B ==>|two words| C',
+      'stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running: start job\n  Running --> Idle: job finished',
+    ]
+    for (const source of sources) {
+      expect(expectBoxesAligned(drawn(source))).toBeGreaterThanOrEqual(2)
+    }
+    const text = lines(drawn(sources[0] as string)).join('\n')
+    expect(text).toMatch(/缺少[ ─]Authorization[ ─]header/)
+    expect(text.match(/[►▼◄▲]/g)).toHaveLength(3)
+  })
+
+  test('a colon in a node label is text, not a line inside its box', () => {
+    const text = lines(drawn('flowchart LR\n  A["Validate: schema v2"] --> B[Save]')).join('\n')
+    expect(text).toContain('Validate: schema v2')
+  })
+
   test('styling and click statements draw nothing; entity codes and markdown strings read as text', () => {
     const text = lines(drawn('flowchart TD\n  A:::red --> B["`**bold** text`"]\n  classDef red fill:#f00\n  style B fill:#0f0\n  linkStyle 0 stroke:#f00\n  click A "http://x"\n  B --> C["a #quot;q#quot; #lt;b#gt; #35;1"]')).join('\n')
     expect(text).not.toContain('click')
