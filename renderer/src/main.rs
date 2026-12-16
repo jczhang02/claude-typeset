@@ -150,9 +150,10 @@ fn render(request: &Value) -> Value {
     if !request.is_object() {
         return json!({ "error": "bad request: not a JSON object", "results": [] });
     }
-    let cfg = protocol::parse_options(request.get("options").unwrap_or(&Value::Null));
+    let mut cfg = protocol::parse_options(request.get("options").unwrap_or(&Value::Null));
     let items = protocol::parse_items(request);
     let cell = detect::detect_cell(&cfg.cell);
+    cfg.fit_to_cell(cell);
     let fg = detect::detect_fg(&cfg.fg);
     // A diagram is text: only pictures need the CJK font.
     let pictured = |item: &&protocol::Item| item.kind != Kind::Diagram;
@@ -201,8 +202,9 @@ fn probe(latex: &str, cfg: &Options, macros: &str, fg: [f32; 3], cell: protocol:
 }
 
 fn check(request: &Value) -> Value {
-    let cfg = protocol::parse_options(request.get("options").unwrap_or(&Value::Null));
+    let mut cfg = protocol::parse_options(request.get("options").unwrap_or(&Value::Null));
     let cell = detect::detect_cell(&cfg.cell);
+    cfg.fit_to_cell(cell);
     let fg = detect::detect_fg(&cfg.fg);
     let font = fonts::install(&cfg.cjk_font);
     let mut problems: Vec<String> = Vec::new();

@@ -22,7 +22,7 @@ const HEALTHY = {
 type Item = { latex: string; display: boolean; kind?: 'tikz' | 'diagram'; engine?: 'tex'; ratexError?: string }
 type Request = {
   items: Item[]
-  options: { fg: string; cell: string; thicken?: number; maxColumns?: number; packages?: string[]; macros?: string; cjkFont?: string; texFallback?: boolean; deferTex?: boolean }
+  options: { fg: string; cell: string; ptPx?: number | 'auto'; thicken?: number; maxColumns?: number; packages?: string[]; macros?: string; cjkFont?: string; texFallback?: boolean; deferTex?: boolean }
 }
 // `holdChecks`, while set, keeps every health check from answering until it settles.
 type Backend = {
@@ -826,6 +826,30 @@ describe('backend', () => {
     expect(backend.requests[0]?.options.thicken).toBe(1)
     await ui.unmount()
   })
+
+  test('sends the formula scale as auto unless set', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply('Has $x$.'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.requests[0]?.options.ptPx).toBe('auto')
+    await ui.unmount()
+  })
+
+  for (const [set, sent] of [[2.5, 2.5], [1, 1], [12, 12]] as const) {
+    test(`a formula scale of ${JSON.stringify(set)} is sent as ${JSON.stringify(sent)}`, { options: { ptPx: set } }, async ($, on) => {
+      const clock = mock.clock(on)
+      const backend = host(on)
+      await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+      await clock.advance(0)
+      const ui = await $.ui.mount({ ...reply('Has $x$.'), surface: 'terminal' })
+      await clock.advance(100)
+      expect(backend.requests[0]?.options.ptPx).toBe(sent)
+      await ui.unmount()
+    })
+  }
 })
 
 describe('redraws', () => {

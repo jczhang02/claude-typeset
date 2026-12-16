@@ -48,7 +48,7 @@ export type Settings = {
   foreground: string // 'auto' or '#rrggbb'
   cell: string // 'auto' or 'WxH'
   baseline: number
-  ptPx: number
+  ptPx: number | 'auto' // 'auto': the renderer sizes formulas to the cell height
   minShrink: number
   thicken: number // alpha a drawn as 1 - (1 - a)^thicken: firmer strokes
   promptHint: boolean
@@ -102,7 +102,7 @@ export const DEFAULTS: Settings = {
   foreground: 'auto',
   cell: 'auto',
   baseline: 0.773,
-  ptPx: 3.4,
+  ptPx: 'auto',
   minShrink: 0.8,
   thicken: 1.8,
   promptHint: true,
@@ -179,6 +179,12 @@ function number(value: unknown, fallback: number, low: number, high: number): nu
   return Number.isFinite(n) && n >= low && n <= high ? n : fallback
 }
 
+function readPtPx(value: unknown): number | 'auto' {
+  const n = typeof value === 'string' && value.trim() === '' ? NaN : Number(value)
+
+  return Number.isFinite(n) && n >= 1 && n <= 12 ? n : 'auto'
+}
+
 /**
  * The `packages` option: names split at commas, semicolons and white space,
  * or a list of names. The backend checks each name (and says which it
@@ -217,7 +223,7 @@ export function readSettings(options: PluginOptions): Settings {
     foreground: /^#[0-9a-fA-F]{6}$/.test(fg) ? fg.toLowerCase() : 'auto',
     cell: /^\d{1,3}x\d{1,3}$/.test(cell) ? cell : 'auto',
     baseline: number(options.baseline, DEFAULTS.baseline, 0.3, 0.95),
-    ptPx: number(options.ptPx, DEFAULTS.ptPx, 1, 12),
+    ptPx: readPtPx(options.ptPx),
     minShrink: number(options.minShrink, DEFAULTS.minShrink, 0.3, 1),
     thicken: number(options.thicken, DEFAULTS.thicken, 1, 4),
     promptHint: options.promptHint !== false,

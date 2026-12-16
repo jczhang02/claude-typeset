@@ -668,7 +668,7 @@ function statusReport(health: Health | undefined): StatusReport {
           {
             label: 'cell',
             value: health.cell ? `${health.cell.width}×${health.cell.height} px` : 'unknown',
-            note: `setting ${settings.cell} · baseline ${settings.baseline} · ${settings.ptPx} px/pt · min shrink ${settings.minShrink} · thicken ${settings.thicken}`,
+            note: `setting ${settings.cell} · baseline ${settings.baseline} · ${settings.ptPx === 'auto' ? 'auto' : `${settings.ptPx} px/pt`} · min shrink ${settings.minShrink} · thicken ${settings.thicken}`,
           },
           { label: 'colour', value: health.fg ?? 'unknown', note: `setting ${settings.foreground}` },
           { label: 'CJK font', value: health.cjkFont ?? 'none found', note: settings.cjkFont ? `setting ${settings.cjkFont}` : undefined },
