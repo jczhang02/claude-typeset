@@ -326,6 +326,21 @@ function artOrReason(t: Table, result: DiagramResult, room: number): RenderEleme
   )
 }
 
+// What stands in for a drawn fence's source while it streams, and for a
+// diagram or tikz picture while the renderer draws it.
+const HELD_LABEL: Record<string, string> = { math: 'formula', mermaid: 'mermaid diagram', tikz: 'tikz picture' }
+
+/** The one dim line a fence shows until it closes, or until its drawing lands. */
+function heldFence(t: Table, language: string): RenderElement {
+  const { Text } = t
+
+  return (
+    <Text dimColor wrap="truncate">
+      {HELD_LABEL[language] ?? language}
+    </Text>
+  )
+}
+
 /** The ref a mermaid block that the renderer draws as a tree is asked for by. */
 function treeRef(source: string): DiagramRef {
   return { latex: source, display: true, kind: 'diagram' }
@@ -337,10 +352,11 @@ function treeRef(source: string): DiagramRef {
  * engine draws a code block and one dim line saying why.
  *
  * A mindmap, and a flowchart that looks like a tree, are drawn by the
- * renderer as an outline tree. While that is on its way a mindmap shows its
- * source and a flowchart its beautiful-mermaid drawing (else its source);
- * a flowchart the renderer refuses ("not a tree") or fails on is drawn by
- * beautiful-mermaid, a mindmap shows its source and why.
+ * renderer as an outline tree. While that is on its way a mindmap shows one
+ * dim line and a flowchart its beautiful-mermaid drawing (else the dim line),
+ * as the streamed fence did, so the finished reply does not show the source
+ * in between; a flowchart the renderer refuses ("not a tree") or fails on is
+ * drawn by beautiful-mermaid, a mindmap shows its source and why.
  */
 function drawDiagram(t: Table, block: Extract<Block, { kind: 'mermaid' }>, width: number, diagram: (ref: DiagramRef, width: number) => DiagramState): RenderElement {
   const { Box, Markdown } = t
@@ -356,10 +372,20 @@ function drawDiagram(t: Table, block: Extract<Block, { kind: 'mermaid' }>, width
     body = tree
   } else if (route?.kind === 'mindmap') {
     const why = tree ?? (typeof state === 'object' && 'error' in state ? state.error : undefined)
-    body = why === undefined ? source() : shownAsSource(t, 'mermaid', block.source, `mermaid mindmap shown as source: ${why.slice(0, 200)}`)
+    body =
+      state === 'pending'
+        ? heldFence(t, 'mermaid')
+        : why === undefined
+          ? source()
+          : shownAsSource(t, 'mermaid', block.source, `mermaid mindmap shown as source: ${why.slice(0, 200)}`)
   } else {
     const art = artOrReason(t, renderMermaid(block.source, room), room)
-    body = typeof art === 'object' ? art : state === 'pending' ? source() : shownAsSource(t, 'mermaid', block.source, `mermaid diagram shown as source: ${art.slice(0, 200)}`)
+    body =
+      typeof art === 'object'
+        ? art
+        : state === 'pending'
+          ? heldFence(t, 'mermaid')
+          : shownAsSource(t, 'mermaid', block.source, `mermaid diagram shown as source: ${art.slice(0, 200)}`)
   }
 
   return indent > 0 ? (
@@ -378,12 +404,12 @@ function tikzRoom(block: Extract<Block, { kind: 'tikz' }>, width: number): numbe
 
 /**
  * A ```tikz block: the picture TeX drew of it, centred as a display
- * formula; its source while the picture is on its way; and where it cannot
- * be drawn (no TeX Live, a TeX error), its source and one dim line saying
- * why, as for a mermaid block.
+ * formula; one dim line while the picture is on its way, as the streamed
+ * fence showed; and where it cannot be drawn (no TeX Live, a TeX error), its
+ * source and one dim line saying why, as for a mermaid block.
  */
 function drawTikz(t: Table, block: Extract<Block, { kind: 'tikz' }>, state: PictureState, width: number): RenderElement {
-  const { Box, Image, Markdown } = t
+  const { Box, Image } = t
   const indent = Math.min(block.indent, width - 1)
   const room = tikzRoom(block, width)
   const body =
@@ -392,7 +418,7 @@ function drawTikz(t: Table, block: Extract<Block, { kind: 'tikz' }>, state: Pict
         <Image source={{ png: state.png }} columns={state.columns} rows={state.rows} alt={state.columns >= 12 ? '[TikZ picture]' : '[TikZ]'} />
       </Box>
     ) : state === 'pending' ? (
-      <Markdown text={fenced(block.source, 'tikz')} />
+      heldFence(t, 'tikz')
     ) : (
       shownAsSource(t, 'tikz', block.source, `tikz picture shown as source: ${state.error.slice(0, 200)}`)
     )
@@ -599,33 +625,6 @@ function drawMarkdown(t: Table, site: string, text: string, blocks: Block[], fra
 // The fences the CodeBlock hook draws, by the language the engine reads off
 // the fence's info string (its first word, lower-cased).
 const DRAWN_FENCE = /^(?:math|mermaid|tikz)$/
-// What stands in for a drawn fence's source while it streams, beside the
-// engine's spinner.
-const HELD_LABEL: Record<string, string> = { math: 'formula', mermaid: 'mermaid diagram', tikz: 'tikz picture' }
-
-/** The one dim line an open fence shows until it closes. */
-function heldFence(t: Table, language: string): RenderElement {
-  const { Text } = t
-
-  return (
-    <Text dimColor wrap="truncate">
-      {HELD_LABEL[language] ?? language}
-    </Text>
-  )
-}
-
-/**
- * Would this closed fence show its source while its picture is on its way
- * (a tikz picture, a mindmap)? In the stream it keeps its held line instead,
- * so the preview goes from that line to the drawing with no source between.
- */
-function showsSourceWhilePending(blocks: Block[], made: Drawn): boolean {
-  const [only] = blocks
-  if (blocks.length !== 1 || only === undefined || !made.isPending) return false
-  if (only.kind === 'tikz') return true
-
-  return only.kind === 'mermaid' && treeRoute(only.source)?.kind === 'mindmap'
-}
 
 // ---------------------------------------------------------------------------
 // Streaming prerender
@@ -952,7 +951,7 @@ export const register: Register = (on, options) => {
       const made = drawMarkdown(t, e.requestId, text, found.blocks, { width, tikzWidth: width, marginTop: 0 })
       if (made.isPending) await $.state.get({ ...REDRAW, id: e.requestId }).catch(() => undefined)
 
-      return showsSourceWhilePending(found.blocks, made) ? heldFence(t, e.props.language) : made.tree
+      return made.tree
     } catch {
       return next(e)
     }

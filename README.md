@@ -186,7 +186,7 @@ A `mindmap`, and a flowchart shaped as a tree, are drawn by the renderer instead
 ```
 - Node shapes, icons (`::icon(...)`) and classes (`:::name`) of a mindmap are not drawn. A mindmap with two roots is refused, as mermaid refuses it.
 - Labels too long for the reply are cut with `…`. A mindmap that still does not fit, or is more than 80 rows, shows as source with the reason; a tree flowchart that does not is drawn as boxes instead.
-- While the renderer draws it (a few milliseconds, usually done while the reply streams), a mindmap shows as source and a flowchart as boxes. Without the renderer a tree flowchart is drawn as boxes and a mindmap shows as source.
+- While the renderer draws it (a few milliseconds, usually done while the reply streams), a mindmap shows one dim line (`mermaid diagram`) and a flowchart shows as boxes. Without the renderer a tree flowchart is drawn as boxes and a mindmap shows as source.
 
 ### TikZ
 
@@ -202,7 +202,8 @@ A closed ` ```tikz ` block, at the top level of a reply or in a list item, is dr
 
 - `\usetikzlibrary{...}` lines may come first. `\usepackage` is allowed there only for `pgfplots`, `circuitikz`, `tikz-3dplot` and the packages in your `packages` option; any other fails the block.
 - It is drawn in the terminal's text colour (`black` too, which a dark terminal would hide) on a transparent background, scaled down to the reply's width and to at most 80 rows. Other colours (`blue!30`) stay as written.
-- It needs TeX Live (`latex`, `dvips`) and Ghostscript. Without them, while it is being drawn, and when TeX refuses it, the block shows as its source with one dim line saying why, as a mermaid block that cannot be drawn does.
+- While TeX draws it, the block shows one dim line (`tikz picture`).
+- It needs TeX Live (`latex`, `dvips`) and Ghostscript. Without them, and when TeX refuses it, the block shows as its source with one dim line saying why, as a mermaid block that cannot be drawn does.
 - `tikz-cd` diagrams inside `$$...$$` are drawn the same way.
 
 ### Reply macros
@@ -233,7 +234,7 @@ The mod expands such definitions as text before the engine sees a formula, and t
 Claude Code draws a reply's text itself while it streams, and a mod cannot replace that live text. Fenced blocks are the exception: Claude Code asks the mod for each top-level fenced block as its opening line arrives and again as it closes.
 
 - A ` ```math `, ` ```mermaid ` or ` ```tikz ` block shows one dim line (`formula`, `mermaid diagram`, `tikz picture`) while its source streams. When its closing fence arrives, it is drawn as in a finished reply, and the reply goes on streaming below it.
-- A formula whose picture is still on its way shows its Unicode stand-in, drawn dim, for one renderer round trip (a few milliseconds). A tikz picture or a mindmap keeps its dim line until the renderer has drawn it.
+- A formula whose picture is still on its way shows its Unicode stand-in, drawn dim, for one renderer round trip (a few milliseconds). A tikz picture or a mindmap keeps its dim line until the renderer has drawn it, also when the finished reply takes the preview's place first.
 - Inline formulas, `$$...$$` and `\[...\]` show as LaTeX source until their text block is finished. Meanwhile the mod reads the stream (without changing it) and queues each formula once its closing `$` has arrived, so when the block ends its formulas are usually typeset already and appear at once.
 - With `promptHint` on, the system prompt asks Claude to write each display formula as a ` ```math ` block, so display math is drawn while the reply streams. GitHub and GitLab render ` ```math ` blocks as math too.
 - A fenced block inside a list item or a quote is not asked for while it streams: it is drawn when its text block is finished, as before.

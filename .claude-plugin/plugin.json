@@ -59,7 +59,7 @@
     "promptHint": {
       "type": "boolean",
       "title": "Tell Claude about it",
-      "description": "Add a short note to the system prompt: write math as $...$ and $$...$$, never in code blocks; mermaid blocks draw as diagrams, tikz blocks as pictures.",
+      "description": "Add a short note to the system prompt: write inline math as $...$ and each display formula as a ```math block, no math in other code blocks; mermaid blocks draw as diagrams, tikz blocks as pictures.",
       "default": true
     },
     "texFallback": {

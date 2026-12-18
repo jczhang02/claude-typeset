@@ -2211,7 +2211,8 @@ function drawnFence(lines: string[], node: Node): Fenced | null {
     .map(line => stripColumns(line, Math.min(indent, indentOf(line)))[1])
     .join('\n')
 
-  return { kind, source }
+  // A formula is read as a $$ block's is, its outer blank space dropped.
+  return { kind, source: kind === 'math' ? source.trim() : source }
 }
 
 function nodeHasDiagram(node: Node, lines: string[]): boolean {
@@ -2748,13 +2749,14 @@ function mergeMarkdown(blocks: Block[]): Block[] {
   return out.filter(block => block.kind !== 'markdown' || block.text.trim() !== '')
 }
 
-// Every formula of the nodes as written, in order (code left out).
-function collectFormulas(nodes: Node[], lines: string[], out: string[]): void {
+// Every formula of the nodes as written, in order (code left out). A math
+// fence in a quote is drawn as source, so its definitions hold for nothing.
+function collectFormulas(nodes: Node[], lines: string[], isQuoted: boolean, out: string[]): void {
   for (const node of nodes) {
     switch (node.type) {
       case 'fence': {
         const fence = drawnFence(lines, node)
-        if (fence?.kind === 'math') {
+        if (!isQuoted && fence?.kind === 'math') {
           out.push(fence.source)
         }
         break
@@ -2767,11 +2769,11 @@ function collectFormulas(nodes: Node[], lines: string[], out: string[]): void {
         out.push(mathBlockSource(lines, node))
         break
       case 'quote':
-        collectFormulas(node.children, node.inner, out)
+        collectFormulas(node.children, node.inner, true, out)
         break
       case 'list':
         for (const item of node.items) {
-          collectFormulas(item.children, item.inner, out)
+          collectFormulas(item.children, item.inner, isQuoted, out)
         }
         break
       default:
@@ -2802,7 +2804,7 @@ export function parseMessage(markdown: string): Block[] {
   activeMacros = null
   if (DEFINES.test(markdown)) {
     const formulas: string[] = []
-    collectFormulas(nodes, lines, formulas)
+    collectFormulas(nodes, lines, false, formulas)
     if (formulas.some(latex => DEFINES.test(latex))) {
       activeMacros = { table: macroTable(formulas), done: new Map() }
     }

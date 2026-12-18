@@ -900,8 +900,22 @@ describe('math fences', () => {
     expect(hasMath('```mathematica\nx^2\n```')).toBe(false)
   })
 
-  test('a math fence and a $$ block with the same formula are one picture', () => {
+  test('a math fence and a $$ block with the same formula are one picture, blank space around it dropped', () => {
     expect(mathRefs(parseMessage('$$x$$\n\n```math\nx\n```'))).toEqual([{ latex: 'x', display: true }])
+    expect(mathRefs(parseMessage('$$x$$\n\n```math\n  x  \n\n```'))).toEqual([{ latex: 'x', display: true }])
+    expect(mathRefs(parseMessage('- ```math\n   y \n  ```'))).toEqual([{ latex: 'y', display: true }])
+  })
+
+  test('a math fence of blank space alone draws nothing and asks for nothing', () => {
+    expect(parseMessage('So:\n\n```math\n   \n```')).toEqual([{ kind: 'markdown', text: 'So:' }])
+    expect(mathRefs(parseMessage('```math\n \n```\n\n- ```math\n\n  ```'))).toEqual([])
+  })
+
+  test('a math fence in a quote shows as source, and its definitions hold for nothing', () => {
+    const blocks = parseMessage('> ```math\n> \\def\\R{X}\n> ```\n\nIn $\\R$.')
+    expect(mathRefs(blocks)).toEqual([{ latex: '\\R', display: false }])
+    // Outside a quote the same fence defines \R for the reply.
+    expect(mathRefs(parseMessage('```math\n\\def\\R{X}\n```\n\nIn $\\R$.'))).toEqual([{ latex: 'X', display: false }])
   })
 })
 

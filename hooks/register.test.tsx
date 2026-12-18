@@ -1211,6 +1211,26 @@ describe('fenced blocks in the stream', () => {
     await ui.unmount()
   })
 
+  test('a reply that ends in a tikz fence keeps the held line when it is finished before TeX lands', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const source = '\\draw (0,0) circle (1);'
+    const preview = await $.ui.mount({ ...fence('tikz', source), surface: 'terminal' })
+    expect(dimmed(await preview.findAll({ type: 'Text' }))).toEqual(['tikz picture'])
+    await preview.unmount()
+    // The text block ends: the finished reply takes the preview's place while TeX still runs.
+    const finished = await $.ui.mount({ ...reply(`A circle:\n\n\`\`\`tikz\n${source}\n\`\`\``), surface: 'terminal' })
+    expect((await finished.findAll({ type: 'Markdown' })).map(item => (item.props as { text?: string }).text)).toEqual(['A circle:'])
+    expect(dimmed(await finished.findAll({ type: 'Text' }))).toEqual(['tikz picture'])
+    await clock.advance(100)
+    expect(backend.batches.filter(batch => batch[0]?.kind === 'tikz')).toHaveLength(1)
+    expect(await finished.findAll({ type: 'Image' })).toHaveLength(1)
+    expect(dimmed(await finished.findAll({ type: 'Text' }))).toEqual([])
+    await finished.unmount()
+  })
+
   test('a closed mindmap fence keeps its held line until the renderer draws its tree', async ($, on) => {
     const clock = mock.clock(on)
     host(on)
@@ -1371,14 +1391,15 @@ describe('mermaid trees', () => {
       ? ran(JSON.stringify({ cell: { width: 19, height: 42 }, fg: '#4c4f69', results: request.items.map(item => (item.kind === 'diagram' ? { error } : { png: PNG, columns: 4, rows: 1, textRow: 0 })) }))
       : undefined
 
-  test('a mindmap shows its source while the renderer draws it, then the tree', async ($, on) => {
+  test('a mindmap shows one dim line while the renderer draws it, then the tree', async ($, on) => {
     const clock = mock.clock(on)
     const backend = host(on)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await clock.advance(0)
     const ui = await $.ui.mount({ ...reply(MINDMAP), surface: 'terminal' })
     const waiting = await ui.findAll({ type: 'Markdown' })
-    expect(waiting.map(item => (item.props as { text?: string }).text)).toContain('```mermaid\nmindmap\n  root((主题))\n    一\n    二\n```')
+    expect(waiting.map(item => (item.props as { text?: string }).text)).toEqual(['A map:'])
+    expect(dimmed(await ui.findAll({ type: 'Text' }))).toEqual(['mermaid diagram'])
     expect(await ui.find({ type: 'Text', text: /shown as source/ })).toBeUndefined()
     await clock.advance(100)
     expect(backend.batches).toEqual([[{ latex: 'mindmap\n  root((主题))\n    一\n    二', display: true, kind: 'diagram' }]])
@@ -1771,9 +1792,10 @@ describe('tikz', () => {
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await clock.advance(0)
     const ui = await $.ui.mount({ ...reply(PICTURE), surface: 'terminal' })
-    // Its source while TeX draws it.
+    // One dim line while TeX draws it, never its source.
     const waiting = await ui.findAll({ type: 'Markdown' })
-    expect(waiting.map(item => (item.props as { text?: string }).text)).toContain('```tikz\n\\draw (0,0) circle (1);\n```')
+    expect(waiting.map(item => (item.props as { text?: string }).text)).toEqual(['A circle:'])
+    expect(dimmed(await ui.findAll({ type: 'Text' }))).toContain('tikz picture')
     await clock.advance(100)
     expect(backend.batches).toContainEqual([{ latex: '\\draw (0,0) circle (1);', display: true, kind: 'tikz' }])
     expect(backend.batches).toContainEqual([{ latex: 'x', display: false }])
