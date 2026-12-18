@@ -84,7 +84,7 @@ jobs:
       # The version whose hooks API the module is written against. Its tests
       # run against a fake host: no account, no session, no network.
       - name: Install Claude Code
-        run: npm install --global @anthropic-ai/claude-code@2.1.319
+        run: npm install --global @anthropic-ai/claude-code@2.1.350
       - name: Validate
         run: claude plugin validate .
       - name: Test

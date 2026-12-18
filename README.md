@@ -2,7 +2,7 @@
   <h1>typeset</h1>
   <p><b>Typeset the LaTeX in Claude's replies and draw mermaid diagrams, right in the terminal. Works inside tmux.</b></p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License"></a>
-  <img src="https://img.shields.io/badge/Claude_Code-2.1.311%2B-d97757?style=flat-square" alt="Claude Code 2.1.311+">
+  <img src="https://img.shields.io/badge/Claude_Code-2.1.350%2B-d97757?style=flat-square" alt="Claude Code 2.1.350+">
   <img src="https://img.shields.io/badge/tmux-supported-1bb91f?style=flat-square&logo=tmux&logoColor=white" alt="tmux supported">
   <img src="https://img.shields.io/badge/KaTeX_corpus-99.5%25-8839ef?style=flat-square" alt="KaTeX corpus 99.5%">
 </div>
@@ -19,7 +19,8 @@
 ## Features
 
 - `$e^{i\pi} + 1 = 0$` becomes a typeset picture that sits on the text baseline.
-- Display math (`$$...$$`, `\[...\]`) is centred on its own lines; a formula wider than the reply is drawn smaller to fit.
+- Display math (` ```math ` blocks, `$$...$$`, `\[...\]`) is centred on its own lines; a formula wider than the reply is drawn smaller to fit.
+- A ` ```math `, ` ```mermaid ` or ` ```tikz ` block is drawn as soon as its closing fence arrives, while the rest of the reply still streams.
 - Pictures pass through tmux to Ghostty or kitty, and the cell size comes from tmux itself.
 - A native renderer typesets one new formula in about 4 ms and ten in about 18 ms; redrawing a typeset reply takes under 2 ms.
 - The engine is [RaTeX](https://github.com/erweixin/RaTeX), a KaTeX-compatible engine in Rust. It draws 99.5 % of the KaTeX function list, with `mhchem`, `amscd` and your own macros, and needs no TeX installation.
@@ -33,7 +34,7 @@
 
 > Formerly `inline-math`. The command is now `/typeset`, and the options live under `typeset@…` in `pluginConfigs` (move your old `inline-math@…` entry). A stored `/inline-math off` does not carry over: the mod starts on.
 
-You need Claude Code 2.1.311 or later and a terminal with the kitty graphics protocol (Ghostty or kitty). Tested on Linux with Ghostty and tmux 3.8 (passthrough needs tmux 3.3 or later); macOS should work but is untested.
+You need Claude Code 2.1.350 or later and a terminal with the kitty graphics protocol (Ghostty or kitty). Tested on Linux with Ghostty and tmux 3.8 (passthrough needs tmux 3.3 or later); macOS should work but is untested.
 
 Formulas are drawn by `typeset-render`, a Rust program in `renderer/`. On first use the mod downloads the build for your platform (Linux x86_64 or arm64, static; macOS arm64 or x86_64) from the GitHub release with `curl`, checks its sha256 against `renderer/checksums.json` with `sha256sum` (`shasum` on macOS), and runs it only if the sum matches. It is kept in `~/.cache/typeset/bin/<version>/` (`$XDG_CACHE_HOME/typeset/...`) and checked again at every session start. A new release's build downloads once its sums are merged into `checksums.json`; until then, build it from a clone (see below). A clone's own build, `renderer/target/release/typeset-render`, is used first when it runs. No Rust toolchain is needed otherwise.
 
@@ -109,7 +110,7 @@ The mod is developed in Ghostty inside tmux.
 
 A formula is kept on one text row when it fits at 80 % of its size or more; a taller one (a fraction, a sum with limits) makes only its own line taller. Bold, italic, strikethrough, inline code and links around formulas keep their styles, and list items keep their markers and hanging indents. Until a picture is ready, its Unicode stand-in takes its place, drawn dim. A formula that cannot be typeset is drawn in the theme's error colour, so it reads apart from the text: inline as its LaTeX source, display as its Unicode stand-in. `/typeset status` lists the error. A whole `align`, `gather` or `equation` is drawn as its inner form (`aligned`, `gathered`), without equation numbers; `\tag{x}` draws as a plain (x).
 
-Not math: code spans and code blocks, `\$`, and prices such as `$5 and $10` (the pandoc rule: an opening `$` must be followed by a non-space, a closing `$` must follow a non-space and must not be followed by a digit). Headings, tables and blockquotes are drawn by Claude Code's own Markdown renderer, so a formula inside one shows as its Unicode stand-in.
+Not math: code spans and code blocks other than ` ```math `, `\$`, and prices such as `$5 and $10` (the pandoc rule: an opening `$` must be followed by a non-space, a closing `$` must follow a non-space and must not be followed by a digit). Headings, tables and blockquotes are drawn by Claude Code's own Markdown renderer, so a formula inside one shows as its Unicode stand-in.
 
 What the engine draws, and what it cannot, is described in [docs/compatibility.md](docs/compatibility.md). On the corpus in `renderer/tests/corpus/`:
 
@@ -229,7 +230,15 @@ The mod expands such definitions as text before the engine sees a formula, and t
 
 ### Streaming
 
-Claude Code draws a reply's text itself while it streams, so formulas show as LaTeX source until their text block is finished; a mod cannot replace that live text. Meanwhile the mod reads the stream (without changing it) and queues each formula once its closing `$` has arrived. When the block ends, its formulas are usually typeset already and appear at once. A formula closed just before the block ends can show as its Unicode stand-in for one renderer round trip (a few milliseconds).
+Claude Code draws a reply's text itself while it streams, and a mod cannot replace that live text. Fenced blocks are the exception: Claude Code asks the mod for each top-level fenced block as its opening line arrives and again as it closes.
+
+- A ` ```math `, ` ```mermaid ` or ` ```tikz ` block shows one dim line (`formula`, `mermaid diagram`, `tikz picture`) while its source streams. When its closing fence arrives, it is drawn as in a finished reply, and the reply goes on streaming below it.
+- A formula whose picture is still on its way shows its Unicode stand-in, drawn dim, for one renderer round trip (a few milliseconds). A tikz picture or a mindmap keeps its dim line until the renderer has drawn it.
+- Inline formulas, `$$...$$` and `\[...\]` show as LaTeX source until their text block is finished. Meanwhile the mod reads the stream (without changing it) and queues each formula once its closing `$` has arrived, so when the block ends its formulas are usually typeset already and appear at once.
+- With `promptHint` on, the system prompt asks Claude to write each display formula as a ` ```math ` block, so display math is drawn while the reply streams. GitHub and GitLab render ` ```math ` blocks as math too.
+- A fenced block inside a list item or a quote is not asked for while it streams: it is drawn when its text block is finished, as before.
+- While it streams, a ` ```math ` block sees only its own macros. A macro the reply defines elsewhere applies to it once the text block is finished.
+- When a text block ends, Claude Code replaces its streamed preview with the finished reply. Pictures already drawn in the preview can blink for about 100 ms at that moment.
 
 ### Speed
 
@@ -279,7 +288,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 | `ptPx` | unset | Formula size in pixels per TeX point (a formula's body size is 10 pt). Unset, it follows the cell height: 3.4 at 42 px cells (a 12 pt font), in proportion for others, so formulas keep to the font size on any screen. |
 | `minShrink` | `0.8` | How far an inline formula may shrink to stay on one row before it takes more rows. |
 | `thicken` | `1.8` | Makes the antialiased edges of thin strokes more opaque (alpha $a$ drawn as $1 - (1 - a)^{t}$), so formulas read as firmly as the terminal font. `1` draws them as the engine does. |
-| `promptHint` | `true` | Add a short note (under 100 tokens) to Claude's system prompt: write math as `$...$` and `$$...$$`, never in code blocks; mermaid blocks draw as diagrams (`mindmap` for hierarchies), tikz blocks as pictures. |
+| `promptHint` | `true` | Add a short note (under 100 tokens) to Claude's system prompt: write inline math as `$...$` and each display formula as a ` ```math ` block, never math in other code blocks; mermaid blocks draw as diagrams (`mindmap` for hierarchies), tikz blocks as pictures. |
 | `texFallback` | `true` | Typeset a formula the built-in engine refuses with TeX Live, when `latex` and `dvipng` are installed (and, on Linux, the kernel has Landlock); also what draws `tikz-cd` and ` ```tikz ` blocks. Off: such formulas show as text, tikz blocks as source. |
 | `packages` | empty | Extra TeX packages for the TeX fallback, separated by commas or spaces (`physics, tensor`); a ` ```tikz ` block may load them too. One that is not installed is skipped, and `/typeset status` names it. On Linux TeX may read only the packages it finds there, so list a package of yours that another of yours loads as well. |
 | `macros` | empty | Your own definitions for every formula: `\newcommand`, `\DeclareMathOperator`, `\def`, one or more lines. A name the engine already has (`\R`) takes your definition. A definition the built-in engine cannot read (an optional argument's default, `\newenvironment`, `\DeclarePairedDelimiter`) is left to the TeX fallback, and `/typeset status` names it. In `settings.json` write `\n` between lines and `\\` for each backslash. |
@@ -310,7 +319,7 @@ Set them in `/config`, or in `~/.claude/settings.json` under `pluginConfigs`:
 - **Formulas look faint or thin beside the text.** Raise `thicken` (2 to 2.5). On a desktop scaled by a fraction (1.25, 1.5) the compositor shrinks the whole window, which thins strokes further.
 - **One formula shows as text in the error colour.** The engine refused it (and TeX too, when installed); `/typeset status` lists recent errors. Check [docs/compatibility.md](docs/compatibility.md).
 - **A diagram shows as source.** The dim line under it says why. A wider window helps when it is too wide.
-- **Claude writes math in code blocks.** Check that `promptHint` is on; the note applies from the next turn.
+- **Claude writes math in code blocks.** Check that `promptHint` is on; the note applies from the next turn. A ` ```math ` block is drawn as a display formula.
 - **Lines of base64 appear in the pane, and old lines stay on screen.** Something other than Claude Code wrote to the pane's tty while a picture was being sent, often a hook that sends a desktop notification (`printf '\ePtmux;...' > "#{pane_tty}"`). A picture can be 100 KB or more and goes out in several writes; a sequence that lands between two of them ends the picture early, and tmux draws the rest of it as text. Never write to the tty of a Claude Code pane: send the sequence through another pane, such as a short-lived hidden window with `allow-passthrough all`, as tmux passes each pane's passthrough to the terminal in one piece. Resize or zoom the pane (`prefix z` twice) to redraw it.
 - **Something looks wrong.** `/typeset off` draws replies as Claude Code does; `claude --debug` logs why a hook was skipped.
 

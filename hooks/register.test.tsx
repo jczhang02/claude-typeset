@@ -747,7 +747,8 @@ describe('commands and prompt', () => {
     const composed = await $.prompt.compose({ ...base, surfaces: ['terminal'] })
     expect(composed.sections.map(section => section.id)).toEqual(['intro', 'typeset:hint'])
     const hint = composed.sections[1]?.text ?? ''
-    expect(hint).toContain('$$...$$')
+    expect(hint).toContain('```math')
+    expect(hint).not.toContain('$$')
     expect(hint).toContain('mermaid')
     expect(hint).toContain('use mindmap for hierarchies')
     expect(hint).toContain('```tikz')
@@ -1119,6 +1120,178 @@ describe('streaming', () => {
     expect(out).toEqual(CHUNKS)
     expect(backend.batches).toHaveLength(0)
     await $.command.run({ ...RUN, command: 'typeset', args: 'on' })
+  })
+})
+
+// A top-level fence as the engine asks for it: open (no source yet) or closed.
+const fence = (language: string, source: string, isClosed = true, requestId = 'fence-1', columns = 80) => ({
+  plugin: 'typeset',
+  component: 'CodeBlock' as const,
+  requestId,
+  viewport: { columns, rows: 40 },
+  props: { language, source: isClosed ? source : '', isClosed },
+})
+
+describe('fenced blocks in the stream', () => {
+  test('an open math, mermaid or tikz fence holds its source with one dim line', async ($, on) => {
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    for (const [language, label] of [
+      ['math', 'formula'],
+      ['mermaid', 'mermaid diagram'],
+      ['tikz', 'tikz picture'],
+    ] as const) {
+      const ui = await $.ui.mount({ ...fence(language, '', false), surface: 'terminal' })
+      const texts = await ui.findAll({ type: 'Text' })
+      expect(texts.map(found => found.text)).toEqual([label])
+      expect(dimmed(texts)).toEqual([label])
+      await ui.unmount()
+    }
+  })
+
+  test('a closed math fence draws its stand-in at once, then its picture when the batch lands', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    const seen = redraws(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+
+    const ui = await $.ui.mount({ ...fence('math', '\\int_0^1 x^2\\,dx = \\frac{1}{3}'), surface: 'terminal' })
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(0)
+    expect(dimmed(await ui.findAll({ type: 'Text' }))).toEqual(['∫₀¹ x² dx = ⅓'])
+    await clock.advance(100)
+    expect(backend.batches).toEqual([[{ latex: '\\int_0^1 x^2\\,dx = \\frac{1}{3}', display: true }]])
+    expect(seen.sites).toEqual(['fence-1'])
+    expect(seen.invalidates).toBe(0)
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    // No bullet and no blank row above: the engine's preview draws those.
+    expect(await ui.find({ type: 'Text', text: '●' })).toBeUndefined()
+    expect(JSON.stringify(await ui.drawn())).not.toContain('"marginTop":1')
+    await ui.unmount()
+  })
+
+  test('a closed math fence of definitions alone draws nothing, as in a finished reply', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...fence('math', '\\newcommand{\\R}{\\mathbb{R}}'), surface: 'terminal' })
+    expect(await ui.findAll({ type: 'Text' })).toHaveLength(0)
+    expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+    await clock.advance(100)
+    expect(backend.batches).toHaveLength(0)
+    await ui.unmount()
+  })
+
+  test('a closed mermaid fence draws its diagram, with no backend call', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...fence('mermaid', 'flowchart LR\n  A[开始] --> B[End]'), surface: 'terminal' })
+    const art = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '').join('\n')
+    expect(art).toMatch(/[┌─│└]/)
+    expect(art).toContain('开始')
+    await clock.advance(100)
+    expect(backend.batches).toHaveLength(0)
+    await ui.unmount()
+  })
+
+  test('a closed tikz fence keeps its held line until TeX draws it, then the picture', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...fence('tikz', '\\draw (0,0) circle (1);'), surface: 'terminal' })
+    expect((await ui.findAll({ type: 'Text' })).map(found => found.text)).toEqual(['tikz picture'])
+    expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+    await clock.advance(100)
+    expect(backend.batches).toContainEqual([{ latex: '\\draw (0,0) circle (1);', display: true, kind: 'tikz' }])
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    await ui.unmount()
+  })
+
+  test('a closed mindmap fence keeps its held line until the renderer draws its tree', async ($, on) => {
+    const clock = mock.clock(on)
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...fence('mermaid', 'mindmap\n  root((主题))\n    一\n    二'), surface: 'terminal' })
+    expect((await ui.findAll({ type: 'Text' })).map(found => found.text)).toEqual(['mermaid diagram'])
+    await clock.advance(100)
+    const art = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '').join('\n')
+    expect(art).toContain('主题')
+    await ui.unmount()
+  })
+
+  test('a streamed math fence is typeset before it closes in the preview, at the width the preview asks', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    on('turn.step', async function* () {
+      yield { kind: 'text' as const, index: 0, text: 'So:\n\n```math\nE = mc^2\n```\n\nand more' }
+
+      return { turnId: 'turn-1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    // A reply drawn earlier at 100 columns: the width the prerender guesses.
+    const earlier = await $.ui.mount({ ...reply('Seen $y$.', true, 'msg-0', 100), surface: 'terminal' })
+    await clock.advance(100)
+    await earlier.unmount()
+    for await (const _ of $.turn.step(STEP));
+    await clock.advance(0)
+    expect(backend.batches.flat().map(item => item.latex)).toContain('E = mc^2')
+    const asked = backend.batches.length
+    const ui = await $.ui.mount({ ...fence('math', 'E = mc^2', true, 'fence-2', 100), surface: 'terminal' })
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    await clock.advance(100)
+    expect(backend.batches).toHaveLength(asked)
+    await ui.unmount()
+  })
+
+  test('the finished reply draws a math fence as a display formula', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const ui = await $.ui.mount({ ...reply('So:\n\n```math\nE = mc^2\n```\n\nDone $x$.'), surface: 'terminal' })
+    await clock.advance(100)
+    expect(backend.batches.flat()).toEqual([
+      { latex: 'E = mc^2', display: true },
+      { latex: 'x', display: false },
+    ])
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(2)
+    expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(1) // "So:"
+    await ui.unmount()
+  })
+
+  test('off, and on another surface, fences are the engine\'s', async ($, on) => {
+    const clock = mock.clock(on)
+    const backend = host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.advance(0)
+    const desktop = await $.ui.mount({ ...fence('math', 'x^2'), surface: 'desktop' })
+    expect((await desktop.find({ type: 'Text' }))?.text).toBe('engine')
+    await desktop.unmount()
+    await $.command.run({ ...RUN, command: 'typeset', args: 'off' })
+    for (const isClosed of [false, true]) {
+      const ui = await $.ui.mount({ ...fence('math', 'x^2', isClosed), surface: 'terminal' })
+      expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
+      await ui.unmount()
+    }
+    await clock.advance(100)
+    expect(backend.batches).toHaveLength(0)
+    await $.command.run({ ...RUN, command: 'typeset', args: 'on' })
+  })
+
+  test('another language never reaches the hook', async ($, on) => {
+    host(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    for (const language of ['latex', 'mathematica', 'js', '']) {
+      const ui = await $.ui.mount({ ...fence(language, 'x^2'), surface: 'terminal' })
+      expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
+      await ui.unmount()
+    }
   })
 })
 
