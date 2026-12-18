@@ -869,9 +869,59 @@ describe('tikz blocks', () => {
   })
 })
 
+describe('math fences', () => {
+  test('a closed math fence is a display formula, at the top level and in a list item', () => {
+    const text = 'So:\n\n```math\nE = mc^2\n```\n\nDone.'
+    expect(hasMath(text)).toBe(true)
+    expect(hasDiagram(text)).toBe(false)
+    expect(parseMessage(text)).toEqual([
+      { kind: 'markdown', text: 'So:' },
+      { kind: 'display', latex: 'E = mc^2', indent: 0, gapBefore: true },
+      { kind: 'markdown', text: 'Done.', gapBefore: true },
+    ])
+    expect(parseMessage('~~~ Math\n\\frac{a}{b}\n~~~')).toEqual([{ kind: 'display', latex: '\\frac{a}{b}', indent: 0 }])
+    const blocks = parseMessage('1. Then\n\n   ```math\n   x^2\n   ```\n2. End')
+    expect(blocks.find(block => block.kind === 'display')).toEqual({ kind: 'display', latex: 'x^2', indent: 3, gapBefore: true })
+    expect(parseMessage('- ```math\n  y\n  ```')).toEqual([{ kind: 'display', latex: 'y', indent: 0, marker: '- ' }])
+  })
+
+  test('its definitions hold for the whole reply, and a definitions-only fence draws nothing', () => {
+    const blocks = parseMessage('```math\n\\newcommand{\\R}{\\mathbb{R}}\n```\n\nIn $\\R$:\n\n```math\nx \\in \\R\n```')
+    expect(mathRefs(blocks)).toEqual([
+      { latex: '\\mathbb{R}', display: false },
+      { latex: 'x \\in \\mathbb{R}', display: true },
+    ])
+  })
+
+  test('unclosed, quoted, or another language: left to the engine', () => {
+    for (const text of ['```math\nx^2', '> ```math\n> x^2\n> ```', '```mathematica\nx^2\n```', '```latex\nx^2\n```']) {
+      expect(parseMessage(text)).toEqual([{ kind: 'markdown', text }])
+    }
+    expect(hasMath('```mathematica\nx^2\n```')).toBe(false)
+  })
+
+  test('a math fence and a $$ block with the same formula are one picture, blank space around it dropped', () => {
+    expect(mathRefs(parseMessage('$$x$$\n\n```math\nx\n```'))).toEqual([{ latex: 'x', display: true }])
+    expect(mathRefs(parseMessage('$$x$$\n\n```math\n  x  \n\n```'))).toEqual([{ latex: 'x', display: true }])
+    expect(mathRefs(parseMessage('- ```math\n   y \n  ```'))).toEqual([{ latex: 'y', display: true }])
+  })
+
+  test('a math fence of blank space alone draws nothing and asks for nothing', () => {
+    expect(parseMessage('So:\n\n```math\n   \n```')).toEqual([{ kind: 'markdown', text: 'So:' }])
+    expect(mathRefs(parseMessage('```math\n \n```\n\n- ```math\n\n  ```'))).toEqual([])
+  })
+
+  test('a math fence in a quote shows as source, and its definitions hold for nothing', () => {
+    const blocks = parseMessage('> ```math\n> \\def\\R{X}\n> ```\n\nIn $\\R$.')
+    expect(mathRefs(blocks)).toEqual([{ latex: '\\R', display: false }])
+    // Outside a quote the same fence defines \R for the reply.
+    expect(mathRefs(parseMessage('```math\n\\def\\R{X}\n```\n\nIn $\\R$.'))).toEqual([{ latex: 'X', display: false }])
+  })
+})
+
 describe('fuzz', () => {
   test('random markdown never throws, and hasMath agrees with parseMessage', () => {
-    const alphabet = ['```mermaid\n', '```tikz\n', '```\n', 'graph TD\n', '\\newcommand{\\R}{\\mathbb{R}}', '\\def\\f#1{#1^2}', '\\R', '\\f', '#1', '$', '$$', '\\', '\\(', '\\)', '\\[', '\\]', '`', '```', '*', '_', '~~', '[', ']', '(', ')', '<', '>', '\n', '\n\n', ' ', '  ', '- ', '1. ', '# ', '|', '---', '中', '，', 'x', 'ab', '{', '}', '^', '\\frac', '\\begin{pmatrix}', '\\end{pmatrix}', '&', '\t', '    ', '😀', '\\left', '\\not']
+    const alphabet = ['```mermaid\n', '```tikz\n', '```math\n', '```\n', 'graph TD\n', '\\newcommand{\\R}{\\mathbb{R}}', '\\def\\f#1{#1^2}', '\\R', '\\f', '#1', '$', '$$', '\\', '\\(', '\\)', '\\[', '\\]', '`', '```', '*', '_', '~~', '[', ']', '(', ')', '<', '>', '\n', '\n\n', ' ', '  ', '- ', '1. ', '# ', '|', '---', '中', '，', 'x', 'ab', '{', '}', '^', '\\frac', '\\begin{pmatrix}', '\\end{pmatrix}', '&', '\t', '    ', '😀', '\\left', '\\not']
     let seed = 7
     const random = (n: number) => {
       seed = (seed * 1103515245 + 12345) & 0x7fffffff

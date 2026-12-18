@@ -25,7 +25,11 @@ import type { DiagramRef, DiagramState, Health, Settings } from './render-client
 // While a reply streams, the engine draws its text itself; a turn.step hook
 // watches the text go by (passing every chunk on unchanged) and queues each
 // formula as soon as it is closed, so its picture is ready when the
-// finished block is drawn.
+// finished block is drawn. A top-level ```math, ```mermaid or ```tikz fence
+// does not wait for that: the engine asks the CodeBlock hook for it in the
+// stream's preview, as it opens (one dim line holds the source back) and as
+// it closes (drawn as in a finished reply). The prompt hint asks for display
+// formulas in ```math fences for that reason.
 
 const COMMAND = 'typeset'
 const STORE_ENABLED = 'enabled'
@@ -84,15 +88,15 @@ const SCAN_TRIGGER = /\$|\\[)\]]|```|~~~/
 
 const PROMPT_HINT = [
   '# Math and diagrams in replies',
-  'This terminal typesets LaTeX: write $...$ inline (no space just inside the $) and $$...$$ on lines of their own for display.',
+  'This terminal typesets LaTeX: write $...$ inline (no space just inside the $) and each display formula in a ```math block of its own.',
   'It also draws ```mermaid blocks (flowchart, sequence, state, class, ER; use mindmap for hierarchies and mind maps) as diagrams, and a ```tikz block (one tikzpicture) as a picture.',
-  'Never put math in code spans or code blocks.',
+  'Never put math in code spans or other code blocks.',
 ].join('\n')
 
 const DEMO = [
   "**Demo.** Euler's identity $e^{i\\pi} + 1 = 0$ links $e$, $i$ and $\\pi$. For samples $x_i \\in \\mathbb{R}$ the mean is $\\bar{x} = \\frac{1}{n}\\sum_{i=1}^{n} x_i$ and the variance $\\sigma^2 = \\mathbb{E}[(X-\\mu)^2]$.",
   'A tall formula makes only its own line taller: $\\sqrt{\\frac{x^2+1}{y}}$, $\\binom{n}{k}$ and $\\int_0^1 f(x)\\,dx$ sit on the text baseline, and the lines around them keep one row.',
-  '$$\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}$$',
+  '```math\n\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}\n```',
   '中文混排: 设 $f(x) = x^2$, 则导数 $f\'(x) = 2x$, 且 $\\lim_{h \\to 0} \\frac{f(x+h) - f(x)}{h} = f\'(x)$. 中文字符占两格, 换行照样对齐.',
   '- A list item with $\\alpha + \\beta = \\gamma$ wraps under its own text, not under the marker, when the line is long enough to need it.\n- **Bold text with $E = mc^2$ inside** and `inline code` keep their styles.',
   'Prices like $5 and $10 stay text, and `$x$` in code stays code.',
@@ -322,6 +326,21 @@ function artOrReason(t: Table, result: DiagramResult, room: number): RenderEleme
   )
 }
 
+// What stands in for a drawn fence's source while it streams, and for a
+// diagram or tikz picture while the renderer draws it.
+const HELD_LABEL: Record<string, string> = { math: 'formula', mermaid: 'mermaid diagram', tikz: 'tikz picture' }
+
+/** The one dim line a fence shows until it closes, or until its drawing lands. */
+function heldFence(t: Table, language: string): RenderElement {
+  const { Text } = t
+
+  return (
+    <Text dimColor wrap="truncate">
+      {HELD_LABEL[language] ?? language}
+    </Text>
+  )
+}
+
 /** The ref a mermaid block that the renderer draws as a tree is asked for by. */
 function treeRef(source: string): DiagramRef {
   return { latex: source, display: true, kind: 'diagram' }
@@ -333,10 +352,11 @@ function treeRef(source: string): DiagramRef {
  * engine draws a code block and one dim line saying why.
  *
  * A mindmap, and a flowchart that looks like a tree, are drawn by the
- * renderer as an outline tree. While that is on its way a mindmap shows its
- * source and a flowchart its beautiful-mermaid drawing (else its source);
- * a flowchart the renderer refuses ("not a tree") or fails on is drawn by
- * beautiful-mermaid, a mindmap shows its source and why.
+ * renderer as an outline tree. While that is on its way a mindmap shows one
+ * dim line and a flowchart its beautiful-mermaid drawing (else the dim line),
+ * as the streamed fence did, so the finished reply does not show the source
+ * in between; a flowchart the renderer refuses ("not a tree") or fails on is
+ * drawn by beautiful-mermaid, a mindmap shows its source and why.
  */
 function drawDiagram(t: Table, block: Extract<Block, { kind: 'mermaid' }>, width: number, diagram: (ref: DiagramRef, width: number) => DiagramState): RenderElement {
   const { Box, Markdown } = t
@@ -352,10 +372,20 @@ function drawDiagram(t: Table, block: Extract<Block, { kind: 'mermaid' }>, width
     body = tree
   } else if (route?.kind === 'mindmap') {
     const why = tree ?? (typeof state === 'object' && 'error' in state ? state.error : undefined)
-    body = why === undefined ? source() : shownAsSource(t, 'mermaid', block.source, `mermaid mindmap shown as source: ${why.slice(0, 200)}`)
+    body =
+      state === 'pending'
+        ? heldFence(t, 'mermaid')
+        : why === undefined
+          ? source()
+          : shownAsSource(t, 'mermaid', block.source, `mermaid mindmap shown as source: ${why.slice(0, 200)}`)
   } else {
     const art = artOrReason(t, renderMermaid(block.source, room), room)
-    body = typeof art === 'object' ? art : state === 'pending' ? source() : shownAsSource(t, 'mermaid', block.source, `mermaid diagram shown as source: ${art.slice(0, 200)}`)
+    body =
+      typeof art === 'object'
+        ? art
+        : state === 'pending'
+          ? heldFence(t, 'mermaid')
+          : shownAsSource(t, 'mermaid', block.source, `mermaid diagram shown as source: ${art.slice(0, 200)}`)
   }
 
   return indent > 0 ? (
@@ -374,12 +404,12 @@ function tikzRoom(block: Extract<Block, { kind: 'tikz' }>, width: number): numbe
 
 /**
  * A ```tikz block: the picture TeX drew of it, centred as a display
- * formula; its source while the picture is on its way; and where it cannot
- * be drawn (no TeX Live, a TeX error), its source and one dim line saying
- * why, as for a mermaid block.
+ * formula; one dim line while the picture is on its way, as the streamed
+ * fence showed; and where it cannot be drawn (no TeX Live, a TeX error), its
+ * source and one dim line saying why, as for a mermaid block.
  */
 function drawTikz(t: Table, block: Extract<Block, { kind: 'tikz' }>, state: PictureState, width: number): RenderElement {
-  const { Box, Image, Markdown } = t
+  const { Box, Image } = t
   const indent = Math.min(block.indent, width - 1)
   const room = tikzRoom(block, width)
   const body =
@@ -388,7 +418,7 @@ function drawTikz(t: Table, block: Extract<Block, { kind: 'tikz' }>, state: Pict
         <Image source={{ png: state.png }} columns={state.columns} rows={state.rows} alt={state.columns >= 12 ? '[TikZ picture]' : '[TikZ]'} />
       </Box>
     ) : state === 'pending' ? (
-      <Markdown text={fenced(block.source, 'tikz')} />
+      heldFence(t, 'tikz')
     ) : (
       shownAsSource(t, 'tikz', block.source, `tikz picture shown as source: ${state.error.slice(0, 200)}`)
     )
@@ -496,7 +526,7 @@ const plans = new Map<string, Plan>()
 
 /** Can this text hold a formula or a diagram at all? A scan, no parse. */
 function mayDraw(text: string): boolean {
-  return /\$\S|\\[([]/.test(text) || /mermaid|tikz/i.test(text)
+  return /\$\S|\\[([]/.test(text) || /mermaid|tikz|math/i.test(text)
 }
 
 function makePlan(text: string): Plan {
@@ -588,6 +618,13 @@ function drawMarkdown(t: Table, site: string, text: string, blocks: Block[], fra
 
   return made
 }
+
+// ---------------------------------------------------------------------------
+// Fenced blocks in the stream
+
+// The fences the CodeBlock hook draws, by the language the engine reads off
+// the fence's info string (its first word, lower-cased).
+const DRAWN_FENCE = /^(?:math|mermaid|tikz)$/
 
 // ---------------------------------------------------------------------------
 // Streaming prerender
@@ -883,6 +920,35 @@ export const register: Register = (on, options) => {
       }
       const made = drawMarkdown($.ui.resolve(e), e.requestId, e.props.text, found.blocks, frame)
       // Subscribes this reply alone to the batch that brings its pictures.
+      if (made.isPending) await $.state.get({ ...REDRAW, id: e.requestId }).catch(() => undefined)
+
+      return made.tree
+    } catch {
+      return next(e)
+    }
+  }).catch(($, e, next) => next(e))
+
+  // A top-level fence of a reply, asked as it opens and as it closes, in the
+  // stream's preview and on a finished row the AssistantMessage hook passed
+  // on. Open, one dim line holds the source back; closed, the fence is drawn
+  // as a reply of that one block, at the width a reply with the bullet gets
+  // (the width the streaming prerender asked its pictures for). The engine
+  // waits on each answer, so a picture on its way is drawn as its stand-in
+  // (a tikz picture or a mindmap keeps the held line) and the fence is drawn
+  // again when the picture lands.
+  on('ui.render', { component: 'CodeBlock', props: { language: DRAWN_FENCE } }, async ($, e, next) => {
+    try {
+      if (e.surface !== 'terminal' || !isEnabled()) return next(e)
+      const t = $.ui.resolve(e)
+      if (!e.props.isClosed) return heldFence(t, e.props.language)
+      const text = fenced(e.props.source, e.props.language)
+      const found = plan(text)
+      // A math fence of definitions alone: nothing, as in a finished reply.
+      if (found === null && e.props.language === 'math') return <t.Box />
+      if (found === null || !('blocks' in found)) return next(e)
+      if (e.viewport?.columns !== undefined) lastColumns = e.viewport.columns
+      const width = frameWidth(e.viewport?.columns, BULLET_GUTTER)
+      const made = drawMarkdown(t, e.requestId, text, found.blocks, { width, tikzWidth: width, marginTop: 0 })
       if (made.isPending) await $.state.get({ ...REDRAW, id: e.requestId }).catch(() => undefined)
 
       return made.tree

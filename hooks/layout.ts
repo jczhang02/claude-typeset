@@ -35,8 +35,9 @@ export type Inline = { kind: 'text'; text: string; style: Style } | { kind: 'mat
 export type Block =
   | { kind: 'markdown'; text: string; indent?: number; gapBefore?: boolean }
   | { kind: 'paragraph'; inlines: Inline[]; marker?: string; indent: number; gapBefore?: boolean }
-  // `marker`: the formula opens a list item, so it sits on the marker's row,
-  // the marker drawn at `indent` and the formula after it.
+  // A $$ or \[ block, or a closed ```math fence. `marker`: the formula opens
+  // a list item, so it sits on the marker's row, the marker drawn at
+  // `indent` and the formula after it.
   | { kind: 'display'; latex: string; indent: number; marker?: string; gapBefore?: boolean }
   // A closed ```mermaid fence at the top level or in a list item: `source`
   // is its body, without the fences and the fence's own indentation.
@@ -2161,8 +2162,9 @@ function scanList(lines: string[], start: number, first: ListMarker): Extract<No
 
 function nodeHasMath(node: Node, lines: string[]): boolean {
   switch (node.type) {
-    case 'blank':
     case 'fence':
+      return drawnFence(lines, node)?.kind === 'math'
+    case 'blank':
     case 'code':
     case 'hr':
       return false
@@ -2177,19 +2179,19 @@ function nodeHasMath(node: Node, lines: string[]): boolean {
   }
 }
 
-type FencedKind = 'mermaid' | 'tikz'
+type FencedKind = 'mermaid' | 'tikz' | 'math'
 type Fenced = { kind: FencedKind; source: string }
 
-// The info string of a fence this mod draws: 'mermaid' or 'tikz', any case,
-// words after it ignored (as hooks/mermaid.ts's isMermaidInfo reads it).
+// The info string of a fence this mod draws: 'mermaid', 'tikz' or 'math',
+// any case, words after it ignored (as hooks/mermaid.ts's isMermaidInfo reads it).
 function fencedKind(info: string): FencedKind | null {
-  const found = /^(mermaid|tikz)(?:\s|$)/i.exec(info.trim())
+  const found = /^(mermaid|tikz|math)(?:\s|$)/i.exec(info.trim())
 
   return found ? ((found[1] as string).toLowerCase() as FencedKind) : null
 }
 
-/** A closed mermaid or tikz fence: its kind and body (the fence's indentation taken off its lines), or null. */
-function diagramSource(lines: string[], node: Node): Fenced | null {
+/** A closed mermaid, tikz or math fence: its kind and body (the fence's indentation taken off its lines), or null. */
+function drawnFence(lines: string[], node: Node): Fenced | null {
   if (node.type !== 'fence' || node.end - node.start < 2) {
     return null
   }
@@ -2209,12 +2211,15 @@ function diagramSource(lines: string[], node: Node): Fenced | null {
     .map(line => stripColumns(line, Math.min(indent, indentOf(line)))[1])
     .join('\n')
 
-  return { kind, source }
+  // A formula is read as a $$ block's is, its outer blank space dropped.
+  return { kind, source: kind === 'math' ? source.trim() : source }
 }
 
 function nodeHasDiagram(node: Node, lines: string[]): boolean {
   if (node.type === 'fence') {
-    return diagramSource(lines, node) !== null
+    const kind = drawnFence(lines, node)?.kind
+
+    return kind === 'mermaid' || kind === 'tikz'
   }
   if (node.type === 'list') {
     return node.items.some(item => item.children.some(child => nodeHasDiagram(child, item.inner)))
@@ -2223,15 +2228,21 @@ function nodeHasDiagram(node: Node, lines: string[]): boolean {
   return false
 }
 
-// A fence line that opens a mermaid or tikz block (the scanner decides
-// whether it does). Anchored to a line start: unanchored, a long run of
-// backticks made every position a start, and the test took time growing
-// with its square.
+// A fence line that opens a mermaid or tikz block, or a math one (the
+// scanner decides whether it does). Anchored to a line start: unanchored, a
+// long run of backticks made every position a start, and the test took time
+// growing with its square.
 const DIAGRAM_HINT = /^[ \t>*+\-\d.)]*(?:`{3,}|~{3,})[ \t]*(?:mermaid|tikz)/im
+const MATH_FENCE_HINT = /^[ \t>*+\-\d.)]*(?:`{3,}|~{3,})[ \t]*math/im
 
 /** Can the markdown hold a mermaid or tikz fence at all? A scan, no parse. */
 function mayHaveDiagram(markdown: string): boolean {
   return /mermaid|tikz/i.test(markdown) && DIAGRAM_HINT.test(markdown)
+}
+
+/** Can the markdown hold a formula, inline, in a block or in a math fence? A scan, no parse. */
+function mayHaveMath(markdown: string): boolean {
+  return (/[$\\]/.test(markdown) && /\$\S|\\[([]/.test(markdown)) || (/math/i.test(markdown) && MATH_FENCE_HINT.test(markdown))
 }
 
 /** True if the markdown holds a mermaid or tikz fence this mod draws (top level or in a list item). */
@@ -2246,7 +2257,7 @@ export function hasDiagram(markdown: string): boolean {
 
 /** True if the markdown holds a formula outside code. */
 export function hasMath(markdown: string): boolean {
-  if (!/[$\\]/.test(markdown) || !/\$\S|\\[([]/.test(markdown)) {
+  if (!mayHaveMath(markdown)) {
     return false
   }
   const lines = markdown.split(/\r?\n/)
@@ -2703,12 +2714,12 @@ function emitList(list: Extract<Node, { type: 'list' }>, indent: number, depth: 
       } else if (child.type === 'list') {
         markerOnly()
         emitList(child, hang, depth + 1, emit)
-      } else if (diagramSource(item.inner, child) !== null) {
+      } else if (nodeHasDiagram(child, item.inner)) {
         markerOnly()
-        const { kind, source } = diagramSource(item.inner, child) as Fenced
-        push(emit, { kind, source, indent: hang })
-      } else if (child.type === 'math') {
-        const latex = mathBlockLatex(item.inner, child)
+        const { kind, source } = drawnFence(item.inner, child) as Fenced
+        push(emit, { kind: kind === 'tikz' ? 'tikz' : 'mermaid', source, indent: hang })
+      } else if (child.type === 'math' || drawnFence(item.inner, child)?.kind === 'math') {
+        const latex = child.type === 'math' ? mathBlockLatex(item.inner, child) : expandMath((drawnFence(item.inner, child) as Fenced).source)
         if (latex === '') {
           continue
         }
@@ -2738,12 +2749,19 @@ function mergeMarkdown(blocks: Block[]): Block[] {
   return out.filter(block => block.kind !== 'markdown' || block.text.trim() !== '')
 }
 
-// Every formula of the nodes as written, in order (code left out).
-function collectFormulas(nodes: Node[], lines: string[], out: string[]): void {
+// Every formula of the nodes as written, in order (code left out). A math
+// fence in a quote is drawn as source, so its definitions hold for nothing.
+function collectFormulas(nodes: Node[], lines: string[], isQuoted: boolean, out: string[]): void {
   for (const node of nodes) {
     switch (node.type) {
+      case 'fence': {
+        const fence = drawnFence(lines, node)
+        if (!isQuoted && fence?.kind === 'math') {
+          out.push(fence.source)
+        }
+        break
+      }
       case 'blank':
-      case 'fence':
       case 'code':
       case 'hr':
         break
@@ -2751,11 +2769,11 @@ function collectFormulas(nodes: Node[], lines: string[], out: string[]): void {
         out.push(mathBlockSource(lines, node))
         break
       case 'quote':
-        collectFormulas(node.children, node.inner, out)
+        collectFormulas(node.children, node.inner, true, out)
         break
       case 'list':
         for (const item of node.items) {
-          collectFormulas(item.children, item.inner, out)
+          collectFormulas(item.children, item.inner, isQuoted, out)
         }
         break
       default:
@@ -2774,8 +2792,7 @@ function collectFormulas(nodes: Node[], lines: string[], out: string[]): void {
  * every formula of it.
  */
 export function parseMessage(markdown: string): Block[] {
-  const mayMath = /[$\\]/.test(markdown) && /\$\S|\\[([]/.test(markdown)
-  if (!mayMath && !mayHaveDiagram(markdown)) {
+  if (!mayHaveMath(markdown) && !mayHaveDiagram(markdown)) {
     return [{ kind: 'markdown', text: markdown }]
   }
   const lines = markdown.split(/\r?\n/)
@@ -2787,7 +2804,7 @@ export function parseMessage(markdown: string): Block[] {
   activeMacros = null
   if (DEFINES.test(markdown)) {
     const formulas: string[] = []
-    collectFormulas(nodes, lines, formulas)
+    collectFormulas(nodes, lines, false, formulas)
     if (formulas.some(latex => DEFINES.test(latex))) {
       activeMacros = { table: macroTable(formulas), done: new Map() }
     }
@@ -2820,10 +2837,10 @@ function emitBlocks(lines: string[], nodes: Node[]): Block[] {
       sawBlank = true
       continue
     }
-    const diagram = diagramSource(lines, node)
+    const fence = drawnFence(lines, node)
     const drawn =
       node.type === 'math' ||
-      diagram !== null ||
+      fence !== null ||
       ((node.type === 'paragraph' || node.type === 'list') && nodeHasMath(node, lines)) ||
       (node.type === 'list' && nodeHasDiagram(node, lines))
     if (!drawn) {
@@ -2844,10 +2861,10 @@ function emitBlocks(lines: string[], nodes: Node[]): Block[] {
     flushPending()
     emit.gap = sawBlank
     sawBlank = false
-    if (diagram !== null) {
-      push(emit, { kind: diagram.kind, source: diagram.source, indent: 0 })
-    } else if (node.type === 'math') {
-      const latex = mathBlockLatex(lines, node)
+    if (fence !== null && fence.kind !== 'math') {
+      push(emit, { kind: fence.kind, source: fence.source, indent: 0 })
+    } else if (node.type === 'math' || fence !== null) {
+      const latex = fence !== null ? expandMath(fence.source) : mathBlockLatex(lines, node)
       if (latex === '') {
         continue // definitions only
       }
